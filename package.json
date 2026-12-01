@@ -1,0 +1,18 @@
+{
+  "name": "ezstat",
+  "version": "0.1.0",
+  "description": "Tiny client for EzStat (https://ezstat.dev): record counts and values, read stats. StatHat-compatible metrics.",
+  "keywords": ["ezstat", "metrics", "stathat", "statsd", "monitoring", "analytics"],
+  "homepage": "https://ezstat.dev",
+  "repository": { "type": "git", "url": "git+https://github.com/clira-dev/ezstat-js.git" },
+  "bugs": { "url": "https://github.com/clira-dev/ezstat-js/issues" },
+  "license": "MIT",
+  "author": "EzStat (https://ezstat.dev)",
+  "type": "module",
+  "exports": { ".": { "types": "./index.d.ts", "default": "./index.js" } },
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "files": ["index.js", "index.d.ts", "README.md", "LICENSE"],
+  "engines": { "node": ">=18" },
+  "scripts": { "test": "node --test test/*.test.js" }
+}
