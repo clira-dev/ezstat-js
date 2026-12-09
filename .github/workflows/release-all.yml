@@ -1,0 +1,100 @@
+name: release-all
+
+# One click releases every EzStat SDK: pushes the matching v-tag to each SDK repo, on the head of its main branch only.
+# Each repo's own release.yml then tests and publishes over OIDC trusted publishing.
+#
+# Needs ONE secret, RELEASE_ALL_TOKEN, stored on the "release-all" environment of THIS repo (the workflow's own
+# GITHUB_TOKEN cannot write to other repos, and a tag pushed with it would not start the release workflows).
+# It must be a GitHub App installation token or a fine-grained PAT owned by clira-dev, limited to these repos:
+#   ezstat-js, ezstat-python, ezstat-ruby, ezstat-go, ezstat-php, ezstat-mcp-server
+# with the single repository permission "Contents: Read and write" (plus the automatic Metadata: read).
+# Nothing else. This workflow does not create that token.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "SDK version without the v, for example 0.2.1 (js, python, ruby, go, php)"
+        required: true
+        type: string
+      mcp_version:
+        description: "ezstat-mcp-server version without the v (it has its own number). Leave empty to skip it."
+        required: false
+        type: string
+      dry_run:
+        description: "Only run the checks and print what would be tagged"
+        required: true
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: release-all
+  cancel-in-progress: false
+
+jobs:
+  tag-all:
+    name: Check every repo, then tag
+    # Only the workflow file on main may run this.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: release-all
+    permissions: {}
+    env:
+      GH_TOKEN: ${{ secrets.RELEASE_ALL_TOKEN }}
+      VERSION: ${{ inputs.version }}
+      MCP_VERSION: ${{ inputs.mcp_version }}
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - name: Check the inputs and the token
+        run: |
+          set -euo pipefail
+          re='^[0-9]+\.[0-9]+\.[0-9]+$'
+          [[ "$VERSION" =~ $re ]] || { echo "version must look like 1.2.3"; exit 1; }
+          if [ -n "$MCP_VERSION" ]; then [[ "$MCP_VERSION" =~ $re ]] || { echo "mcp_version must look like 1.2.3"; exit 1; }; fi
+          [ -n "$GH_TOKEN" ] || { echo "RELEASE_ALL_TOKEN is not set on the release-all environment"; exit 1; }
+      - name: Preflight every repo (nothing is tagged until all pass)
+        run: |
+          set -euo pipefail
+          : > plan.txt
+          check() {
+            repo="$1"; ver="$2"; kind="$3"
+            sha=$(gh api "repos/clira-dev/$repo/commits/main" --jq .sha)
+            if gh api "repos/clira-dev/$repo/git/ref/tags/v$ver" >/dev/null 2>&1; then
+              echo "FAIL $repo: tag v$ver already exists"; return 1
+            fi
+            if [ "$kind" != "tagonly" ]; then
+              gh api "repos/clira-dev/$repo/contents/.github/workflows/release.yml?ref=$sha" --jq .name >/dev/null \
+                || { echo "FAIL $repo: no release.yml on main"; return 1; }
+            fi
+            case "$kind" in
+              npm)    have=$(gh api -H "Accept: application/vnd.github.raw" "repos/clira-dev/$repo/contents/package.json?ref=$sha" | jq -r .version) ;;
+              python) have=$(gh api -H "Accept: application/vnd.github.raw" "repos/clira-dev/$repo/contents/pyproject.toml?ref=$sha" | sed -n 's/^version *= *"\(.*\)"/\1/p' | head -1) ;;
+              ruby)   have=$(gh api -H "Accept: application/vnd.github.raw" "repos/clira-dev/$repo/contents/ezstat.gemspec?ref=$sha" | sed -n "s/.*spec.version *= *'\(.*\)'.*/\1/p" | head -1) ;;
+              tagonly) have="$ver" ;;
+            esac
+            if [ "$have" != "$ver" ]; then echo "FAIL $repo: main has version '$have', not $ver"; return 1; fi
+            echo "ok   $repo main@${sha:0:10} -> v$ver"
+            echo "$repo $sha $ver" >> plan.txt
+          }
+          rc=0
+          check ezstat-go "$VERSION" tagonly || rc=1
+          check ezstat-php "$VERSION" tagonly || rc=1
+          check ezstat-js "$VERSION" npm || rc=1
+          check ezstat-python "$VERSION" python || rc=1
+          check ezstat-ruby "$VERSION" ruby || rc=1
+          if [ -n "$MCP_VERSION" ]; then check ezstat-mcp-server "$MCP_VERSION" npm || rc=1; fi
+          exit $rc
+      - name: Push the tags (each at the head of main that was just checked)
+        if: ${{ inputs.dry_run == false }}
+        run: |
+          set -euo pipefail
+          while read -r repo sha ver; do
+            gh api -X POST "repos/clira-dev/$repo/git/refs" -f "ref=refs/tags/v$ver" -f "sha=$sha" --jq .ref
+            echo "tagged $repo v$ver at $sha"
+          done < plan.txt
+      - name: Dry run summary
+        if: ${{ inputs.dry_run == true }}
+        run: echo "Dry run, nothing was tagged. The plan is printed above."
