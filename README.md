@@ -73,6 +73,25 @@ With batching on:
   the number of points only.
 - Points with a timestamp or ikey are sent one by one, even with batching on.
 
+## Connections
+
+The per-point path keeps its connection: one `EzStat` client sends its requests, one after the
+other, over a single TCP (and TLS) connection, and a burst of parallel requests shares a small
+pool. This is the connection pool of `fetch` itself (Node's built-in one; the client adds no
+dependency), which closes an idle connection after a few seconds, before a server's own idle
+limit. On a benchmark through nginx, a new TLS connection per request cost 88-91% of the
+throughput.
+
+- A request that fails after it was written (the server reset the connection, a timeout) is
+  **not** sent again: the server may already have stored the point. The call rejects and is
+  counted failed; to send it again safely, give the point an `ikey`.
+- A redirect is never followed, and the `timeoutMs` applies to each request, as before.
+- `keepalive: false` sends `Connection: close` with every request, so the server closes the
+  connection after it. A custom `fetch` receives the same header.
+- Only the first 64 KiB of the answer to a write are read. An answer is an error when `status`
+  is `"error"`, or `error` is a non-empty string or `true` (`{"error":0}`, `[]`, `{}` are not).
+- With batching on, the batcher still keeps its own connection, as in 0.2.1.
+
 ## API
 
 ### `new EzStat(apiKey, opts?)`
@@ -88,6 +107,8 @@ With batching on:
 - `opts.batch` (boolean): send points in batches (see above). Off by default.
 - `opts.onError` (function): with batching on, one call for each point the client refuses and
   each batch it could not send. The API key never appears in these errors.
+- `opts.keepalive` (boolean): reuse the connection between requests (see "Connections").
+  Default `true`; `false` sends `Connection: close`.
 - `opts.fetch`: a custom fetch for the per-point path.
 
 ### `count(stat, count = 1, opts?)`, `value(stat, value, opts?)`

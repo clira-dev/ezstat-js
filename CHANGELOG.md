@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.2 (unreleased)
+
+- Keep-alive is the default for the per-point path: sequential sends go over one TCP connection and
+  parallel ones share a pool (`fetch`'s own). The client waits one tick after reading an answer so
+  `fetch` has put the connection back before the next send (0.2.1 opened a second connection for
+  every other send). `keepalive: false` sends `Connection: close` (a custom `fetch` gets the header too).
+- A request that fails after it was written is not sent again, so a point is never counted twice;
+  the call rejects and is counted failed. Use an `ikey` to send it again safely.
+- Only the first 64 KiB of the answer to a write are read; one rule for an error answer in every SDK:
+  `status` is `"error"`, or `error` is a non-empty string or `true` (`{"error":0}`, `[]`, `{}` and
+  `{"Status":"error"}` are not). Reads (`/api/v1`) keep the `status` check.
+- README: the Connections section and the `keepalive` option.
+
 ## 0.2.1 (unreleased)
 
 - Redirects are refused on every request that goes through `fetch` (the per-point `POST /ez`,
