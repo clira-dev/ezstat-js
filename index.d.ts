@@ -7,6 +7,8 @@ export interface EzStatOptions {
   timeoutMs?: number;
   fetch?: typeof fetch;
   strict?: boolean;
+  /** Reuse the connection between requests (default true); false sends `Connection: close`. */
+  keepalive?: boolean;
   /** Keep points in memory and send them in batches (off by default). */
   batch?: boolean;
   /** With batching on: one call for each point refused and each batch that could not be sent. */
@@ -49,12 +51,12 @@ export declare const MAX_BUFFER_POINTS: 10000;
 export declare const MAX_TRIES: 3;
 export declare const CONNECT_RETRY_WAIT_MS: 1000;
 export declare const MAX_RETRY_AFTER: 300;
-export declare const USER_AGENT: "ezstat-js/0.2.0";
+export declare const USER_AGENT: "ezstat-js/0.2.2";
 /** The server's acceptance rule for stat names. */
 export declare function validStatName(stat: unknown): boolean;
 /** Seconds to wait from a Retry-After header (delta-seconds or an HTTP date), or null. */
 export declare function parseRetryAfter(header: string | null | undefined, now?: number): number | null;
 /** Replaces the API key, as written and in its escaped forms, with [redacted]. */
 export declare function redact(text: string, key: string): string;
-export declare const VERSION: "0.2.0";
+export declare const VERSION: "0.2.2";
 export default EzStat;

@@ -1,6 +1,6 @@
 {
   "name": "ezstat",
-  "version": "0.2.0",
+  "version": "0.2.2",
   "description": "Tiny client for EzStat (https://ezstat.dev): record counts and values, read stats. StatHat-compatible metrics.",
   "keywords": ["ezstat", "metrics", "stathat", "statsd", "monitoring", "analytics"],
   "homepage": "https://ezstat.dev",

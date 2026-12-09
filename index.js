@@ -1,9 +1,9 @@
-// EzStat client 0.2.0: zero dependencies, Node >= 18 (the per-point path also runs in Deno, Bun,
+// EzStat client 0.2.2: zero dependencies, Node >= 18 (the per-point path also runs in Deno, Bun,
 // edge runtimes and browsers; opt-in batching uses the Node http/https keep-alive agent).
 // API reference: https://ezstat.dev/docs
 const STAT_RE = /^[A-Za-z0-9 ._-]{1,128}$/;
 
-export const VERSION = "0.2.0";
+export const VERSION = "0.2.2";
 export const MAX_BATCH_POINTS = 100;
 export const MAX_BATCH_BYTES = 7 * 1024;
 export const FLUSH_INTERVAL_MS = 1000;
@@ -11,7 +11,7 @@ export const MAX_BUFFER_POINTS = 10000;
 export const MAX_TRIES = 3;
 export const CONNECT_RETRY_WAIT_MS = 1000;
 export const MAX_RETRY_AFTER = 300;
-export const USER_AGENT = "ezstat-js/0.2.0";
+export const USER_AGENT = "ezstat-js/0.2.2";
 const KEEPALIVE_IDLE_MS = 30000;
 
 export class EzStatError extends Error {
@@ -226,6 +226,67 @@ function redactDeep(value, key) {
       .map(([k, v]) => [redact(k, key), redactDeep(v, key)]));
   }
   return value;
+}
+
+// A fetch called with `redirect: "error"` throws a TypeError ("fetch failed", cause
+// "unexpected redirect") instead of returning the 3xx answer.
+function isRedirectError(err) {
+  for (let e = err, depth = 0; e && depth < 4; e = e.cause, depth += 1) {
+    if (typeof e.message === "string" && /unexpected redirect/i.test(e.message)) return true;
+  }
+  return false;
+}
+
+function redirectRefused(apiKey, status) {
+  const code = status >= 300 && status < 400 ? ` (HTTP ${status})` : "";
+  return new EzStatError(redact(`EzStat: the redirect was refused${code}`, apiKey), status || undefined);
+}
+
+/**
+ * The one rule for an error answer to a point write, the same in every SDK: `status` is exactly
+ * "error", or `error` is a non-empty string or `true`. Keys are matched exactly (`Status` is not
+ * `status`); `{"error":0}`, `[]` and `{}` are not refusals.
+ */
+function isRefusal(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+  const error = Object.hasOwn(data, "error") ? data.error : undefined;
+  return data.status === "error" || error === true || (typeof error === "string" && error !== "");
+}
+
+/** Only this much of an answer to a write is read. */
+const MAX_ANSWER_BYTES = 64 * 1024;
+
+/** The first MAX_ANSWER_BYTES of the answer, as text. */
+async function readAnswer(res) {
+  const reader = res.body && typeof res.body.getReader === "function" ? res.body.getReader() : null;
+  if (!reader) return (await res.text()).slice(0, MAX_ANSWER_BYTES);
+  const chunks = [];
+  let total = 0;
+  while (total < MAX_ANSWER_BYTES) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.length;
+  }
+  if (total >= MAX_ANSWER_BYTES) {
+    try { await reader.cancel(); } catch { /* the rest is not used */ }
+  }
+  const all = new Uint8Array(total);
+  let at = 0;
+  for (const c of chunks) { all.set(c, at); at += c.length; }
+  return new TextDecoder().decode(all.subarray(0, MAX_ANSWER_BYTES));
+}
+
+/**
+ * Lets the HTTP client put the connection back in its pool before the caller's next send: the
+ * next request issued from the same tick as the end of the answer would otherwise find the
+ * connection busy and open a second one.
+ */
+function yieldToPool() {
+  return new Promise((resolve) => {
+    if (typeof setImmediate === "function") setImmediate(resolve);
+    else setTimeout(resolve, 0);
+  });
 }
 
 function isErrorAnswer(text) {
@@ -834,6 +895,8 @@ export class EzStat {
    *   error (429 when the datapoint quota is exceeded) instead of HTTP 200.
    *   Either way, a 200 body with `status: "error"` is treated as a failure.
    *   `batch: true` keeps points in memory and sends them together (see the README).
+   *   `keepalive: false` asks the server to close the connection after each request (sent as
+   *   `Connection: close`); by default `fetch` keeps the connection open and reuses it.
    */
   constructor(apiKey, opts = {}) {
     if (!apiKey) throw new Error("EzStat: apiKey is required (get one at https://ezstat.dev)");
@@ -841,6 +904,7 @@ export class EzStat {
     this.baseUrl = (opts.baseUrl ?? "https://api.ezstat.dev").replace(/\/$/, "");
     this.timeoutMs = opts.timeoutMs ?? 5000;
     this.strict = Boolean(opts.strict);
+    this.keepAlive = opts.keepalive !== false;
     this._fetch = opts.fetch ?? globalThis.fetch;
     this.onError = typeof opts.onError === "function" ? opts.onError : null;
     this._counts = { sent: 0, failed: 0, dropped: 0 };
@@ -946,12 +1010,32 @@ export class EzStat {
   }
 
   async _send(url, init) {
-    const res = await this._fetch(url, { ...init, signal: AbortSignal.timeout(this.timeoutMs) });
-    const text = await res.text();
+    // Redirects are not followed. With fetch's default `redirect: "follow"`, a 307 or 308 answer
+    // to a POST is re-sent, with the key in the body, to the redirect target, and a same-origin
+    // redirect keeps the Authorization header. `redirect: "manual"` is set after `init`, so it
+    // reaches a custom fetch too. A 3xx answer, an opaque redirect (browsers), or a fetch that
+    // reports it followed a redirect anyway is refused as an EzStatError.
+    const write = init.method === "POST";
+    // Keep-alive is the default (fetch reuses the connection); keepalive: false asks to close it.
+    const headers = this.keepAlive ? init.headers : { ...init.headers, Connection: "close" };
+    let res;
+    try {
+      res = await this._fetch(url, { ...init, headers, redirect: "manual", signal: AbortSignal.timeout(this.timeoutMs) });
+    } catch (err) {
+      if (isRedirectError(err)) throw redirectRefused(this.apiKey, 0);
+      throw err;
+    }
+    if (res.type === "opaqueredirect" || res.redirected || (res.status >= 300 && res.status < 400)) {
+      try { await res.body?.cancel(); } catch { /* the answer is not used */ }
+      throw redirectRefused(this.apiKey, res.status);
+    }
+    // A write's answer is small: only its first 64 KiB are read. A read (/api/v1) is read whole.
+    const text = write ? await readAnswer(res) : await res.text();
+    await yieldToPool();
     let data; try { data = JSON.parse(text); } catch { data = text; }
     const cleanBody = redactDeep(data, this.apiKey);
     const msg = messageFrom(cleanBody);
-    const ezFailed = data && typeof data === "object" && data.status === "error";
+    const ezFailed = write ? isRefusal(data) : (data && typeof data === "object" && data.status === "error");
     if (!res.ok || ezFailed) {
       // The API key never appears in an error message (a server can echo it): redact first,
       // then cut to 200 characters. An object or array msg is redacted too.
