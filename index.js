@@ -1,6 +1,18 @@
-// EzStat client: zero dependencies, works in Node >= 18, Deno, Bun, edge runtimes and browsers.
+// EzStat client 0.2.0: zero dependencies, Node >= 18 (the per-point path also runs in Deno, Bun,
+// edge runtimes and browsers; opt-in batching uses the Node http/https keep-alive agent).
 // API reference: https://ezstat.dev/docs
 const STAT_RE = /^[A-Za-z0-9 ._-]{1,128}$/;
+
+export const VERSION = "0.2.0";
+export const MAX_BATCH_POINTS = 100;
+export const MAX_BATCH_BYTES = 7 * 1024;
+export const FLUSH_INTERVAL_MS = 1000;
+export const MAX_BUFFER_POINTS = 10000;
+export const MAX_TRIES = 3;
+export const CONNECT_RETRY_WAIT_MS = 1000;
+export const MAX_RETRY_AFTER = 300;
+export const USER_AGENT = "ezstat-js/0.2.0";
+const KEEPALIVE_IDLE_MS = 30000;
 
 export class EzStatError extends Error {
   /**
@@ -22,13 +34,806 @@ function messageFrom(body) {
   if (body && typeof body === "object") return body.msg ?? body.error;
 }
 
+// --- helpers shared by the batching path ----------------------------------------------------
+
+const TRIM_SET = new Set(Array.from(
+  "\t\n\u000b\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007"
+  + "\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"));
+const MARKUP_CHARS = /[<>"'&]/g;
+const NAME_CHARS = /^[A-Za-z0-9_\-. ]+$/;
+const MAX_ABS_NUMBER = 1e15;
+// The three HTTP-date forms (RFC 1123, RFC 850, asctime), nothing looser. An HTTP date is
+// always UTC, whatever the machine's zone is.
+const MONTHS = {
+  Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11,
+};
+// Zone names Python's email.utils knows, in minutes east of UTC. An unknown name is read as UTC,
+// as Python does (it returns a naive datetime, which the caller then takes as UTC).
+const ZONE_OFFSETS = {
+  UT: 0, UTC: 0, GMT: 0, Z: 0,
+  EST: -300, EDT: -240, CST: -360, CDT: -300, MST: -420, MDT: -360, PST: -480, PDT: -420,
+  HST: -600, HDT: -540, AKST: -540, AKDT: -480,
+  AEST: 600, AEDT: 660, ACST: 570, ACDT: 630, AWST: 480, AWDT: 540, NZST: 720, NZDT: 780,
+};
+const HTTP_DATE_RE = /^[A-Za-z]{3}, (\d{1,2}) ([A-Za-z]{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) ([A-Za-z]{1,5}|[+-]\d{4})$/;
+const HTTP_DATE_850_RE = /^[A-Za-z]+, (\d{2})-([A-Za-z]{3})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
+const HTTP_DATE_ASCTIME_RE = /^[A-Za-z]{3} ([A-Za-z]{3}) ( ?\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/;
+const MAX_STAT_NAME_LENGTH = 128;
+
+function trimSet(s) {
+  let a = 0;
+  let b = s.length;
+  while (a < b && TRIM_SET.has(s[a])) a += 1;
+  while (b > a && TRIM_SET.has(s[b - 1])) b -= 1;
+  return s.slice(a, b);
+}
+
+// Removes each "<" through the first ">" after it, in one pass, the way the server does.
+function stripTags(s) {
+  let start = s.indexOf("<");
+  if (start === -1) return s;
+  let out = "";
+  let pos = 0;
+  while (start !== -1) {
+    const end = s.indexOf(">", start + 1);
+    if (end === -1) break;
+    out += s.slice(pos, start);
+    pos = end + 1;
+    start = s.indexOf("<", pos);
+  }
+  return out + s.slice(pos);
+}
+
+/** The server's acceptance rule for stat names. */
+export function validStatName(stat) {
+  if (typeof stat !== "string" || trimSet(stat) === "") return false;
+  const cleaned = trimSet(stripTags(stat).replace(MARKUP_CHARS, ""));
+  return cleaned.length > 0 && cleaned.length <= MAX_STAT_NAME_LENGTH && NAME_CHARS.test(cleaned);
+}
+
+/** The JSON text for a count or value, or null when the server would refuse it. */
+function numberJson(x) {
+  if (typeof x === "boolean") return null;
+  let n;
+  if (typeof x === "number") {
+    n = x;
+  } else if (typeof x === "string" && x.trim() !== "") {
+    n = Number(x);
+  } else {
+    return null;
+  }
+  if (!Number.isFinite(n) || Math.abs(n) > MAX_ABS_NUMBER) return null;
+  return String(n);
+}
+
+/** JSON text with non-ASCII characters escaped, like Python's json.dumps. */
+function jsonString(value) {
+  return JSON.stringify(value).replace(/[\u007f-\uffff]/g, (c) =>
+    "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+}
+
+function zoneOffsetMinutes(zone) {
+  if (/^[+-]\d{4}$/.test(zone)) {
+    const hours = Number(zone.slice(1, 3));
+    const minutes = Number(zone.slice(3, 5));
+    if (hours > 23 || minutes > 59) return NaN;
+    return (zone[0] === "-" ? -1 : 1) * (hours * 60 + minutes);
+  }
+  const known = ZONE_OFFSETS[zone.toUpperCase()];
+  return known === undefined ? 0 : known;
+}
+
+function httpDatePartsMs(year, monthName, day, hour, minute, second, offset) {
+  const month = MONTHS[monthName];
+  if (month === undefined || !Number.isFinite(offset)) return null;
+  const asUtc = Date.UTC(year, month, day, hour, minute, second);
+  const check = new Date(asUtc);
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month || check.getUTCDate() !== day
+    || check.getUTCHours() !== hour || check.getUTCMinutes() !== minute
+    || check.getUTCSeconds() !== second) return null;
+  return asUtc - offset * 60000;
+}
+
+/** Milliseconds since the epoch for the three HTTP-date forms, always UTC, or null. */
+function httpDateMs(text) {
+  let m = HTTP_DATE_RE.exec(text);
+  if (m) {
+    return httpDatePartsMs(+m[3], m[2], +m[1], +m[4], +m[5], +m[6], zoneOffsetMinutes(m[7]));
+  }
+  m = HTTP_DATE_850_RE.exec(text);
+  if (m) {
+    const two = +m[3];
+    return httpDatePartsMs(two < 50 ? 2000 + two : 1900 + two, m[2], +m[1], +m[4], +m[5], +m[6], 0);
+  }
+  m = HTTP_DATE_ASCTIME_RE.exec(text);
+  if (m) {
+    // The asctime form has no zone: HTTP dates are UTC, never local time.
+    return httpDatePartsMs(+m[6], m[1], +String(m[2]).trim(), +m[3], +m[4], +m[5], 0);
+  }
+  return null;
+}
+
+/**
+ * Seconds to wait from a Retry-After header (delta-seconds or HTTP-date), or null.
+ * Waits longer than 300 seconds are treated as 300.
+ */
+export function parseRetryAfter(header, now = Date.now()) {
+  if (header == null) return null;
+  const text = String(header).trim();
+  if (/^[0-9]+$/.test(text)) {
+    // Leading zeros say nothing about the size: "0000005" is 5, not the cap.
+    const digits = text.replace(/^0+/, "");
+    if (digits.length > 6) return MAX_RETRY_AFTER; // far past the cap: no need to convert it
+    return Math.min(Number(digits || "0"), MAX_RETRY_AFTER);
+  }
+  const when = httpDateMs(text); // only the three HTTP-date forms, all as UTC
+  if (when === null || !Number.isFinite(when)) return null;
+  const seconds = (when - now) / 1000;
+  return Math.min(Math.max(seconds, 0), MAX_RETRY_AFTER);
+}
+
+/** Percent-encoding like Python's urllib.parse.quote(key, safe=""): !'()* are escaped too. */
+function strictQuote(s) {
+  return encodeURIComponent(s)
+    .replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+/**
+ * Replaces the API key, as written and in the escaped forms the references redact, with
+ * [redacted]: the key, quote(key, safe=""), quote_plus(key), the form encoding the request
+ * bodies use, and the JSON-escaped form jsonString() writes.
+ */
+export function redact(text, key) {
+  if (typeof text !== "string" || typeof key !== "string" || key === "") return text;
+  let quoted = "";
+  let json = "";
+  let strict = "";
+  let strictPlus = "";
+  let form = "";
+  try {
+    quoted = JSON.stringify(key).slice(1, -1);
+    json = jsonString(key).slice(1, -1);
+    strict = strictQuote(key);
+    strictPlus = strict.replace(/%20/g, "+");
+    form = new URLSearchParams({ k: key }).toString().slice(2);
+  } catch {
+    // A lone surrogate cannot be encoded: the plain form is still redacted.
+  }
+  const forms = new Set([
+    key,
+    quoted,
+    json,
+    strict,
+    strictPlus,
+    form,
+    encodeURIComponent(key),
+    encodeURIComponent(key).replace(/%20/g, "+"),
+  ]);
+  let out = text;
+  // The longest form first, so no form can leave a piece of another one behind.
+  for (const f of [...forms].sort((a, b) => b.length - a.length)) {
+    if (f) out = out.split(f).join("[redacted]");
+  }
+  return out;
+}
+
+function redactDeep(value, key) {
+  if (typeof value === "string") return redact(value, key);
+  if (Array.isArray(value)) return value.map((v) => redactDeep(v, key));
+  if (value && typeof value === "object") {
+    // Object.fromEntries defines own data properties, so a "__proto__" key stays a key.
+    return Object.fromEntries(Object.entries(value)
+      .map(([k, v]) => [redact(k, key), redactDeep(v, key)]));
+  }
+  return value;
+}
+
+function isErrorAnswer(text) {
+  try {
+    const parsed = JSON.parse(text);
+    return !!parsed && typeof parsed === "object" && parsed.status === "error";
+  } catch {
+    return false;
+  }
+}
+
+function monotonic() {
+  return performance.now();
+}
+
+/** How long flush() and close() may spend: the timeout when it is positive, else 5 s. */
+function budgetMs(timeoutMs, arg) {
+  const value = arg === undefined || arg === null ? timeoutMs : arg;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 5000;
+  return n;
+}
+
+/** One request's timeout: null means no timeout. */
+function requestTimeoutMs(timeoutMs) {
+  const n = Number(timeoutMs);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+// Lazily loaded so that a browser bundle of the per-point path never asks for node:http.
+// No literal "node:" specifier: a bundler would resolve it at build time. Node's own
+// process.getBuiltinModule is used when present, else a dynamic import of a computed name.
+let httpModule = null;
+let httpsModule = null;
+async function builtinModule(name) {
+  const get = globalThis.process && typeof globalThis.process.getBuiltinModule === "function"
+    ? globalThis.process.getBuiltinModule
+    : null;
+  if (get) return get.call(globalThis.process, name);
+  return (await import(/* webpackIgnore: true */ /* @vite-ignore */ name)).default;
+}
+async function loadHttp(protocol) {
+  if (protocol === "https:") {
+    if (!httpsModule) httpsModule = await builtinModule("node:https");
+    return httpsModule;
+  }
+  if (!httpModule) httpModule = await builtinModule("node:http");
+  return httpModule;
+}
+
+// --- the opt-in batcher ---------------------------------------------------------------------
+
+const LIVE = new Set(); // WeakRef<Batcher>: batchers that may still have points at process end
+let exitHookInstalled = false;
+let exitFlushing = false;
+
+function hasExitHooks() {
+  return typeof process !== "undefined" && typeof process.on === "function";
+}
+
+function liveBatchers() {
+  const out = [];
+  for (const ref of LIVE) {
+    const b = ref.deref();
+    if (b) out.push(b);
+    else LIVE.delete(ref); // the client was collected: nothing left to flush
+  }
+  return out;
+}
+
+function registerExitHook(batcher) {
+  LIVE.add(batcher._liveRef);
+  if (exitHookInstalled || !hasExitHooks()) return;
+  exitHookInstalled = true;
+  process.on("beforeExit", () => {
+    // A batch the sender holds while it waits out a Retry-After or a connect wait counts too.
+    const open = liveBatchers()
+      .filter((b) => !b._closed && (b._queue.length > 0 || b._busy));
+    if (!open.length || exitFlushing) return undefined; // synchronous: lets the process exit
+    exitFlushing = true;
+    return (async () => {
+      try {
+        for (const b of open) {
+          const before = b._counts.failed;
+          await b.close();
+          const lost = b._counts.failed - before;
+          if (lost > 0 && !b._client.onError) {
+            const what = lost === 1 ? "1 point was" : `${lost} points were`;
+            process.stderr.write(`ezstat: ${what} not sent before the program ended\n`);
+          }
+        }
+      } catch {
+        // Never turn a lost point into a crash at exit.
+      } finally {
+        exitFlushing = false;
+      }
+    })();
+  });
+}
+
+class Batcher {
+  constructor(client) {
+    this._client = client;
+    this._counts = client._counts;
+    this._closed = false;
+    this._closing = false;
+    this._deadline = 0;
+    this._queue = []; // {at, seq, data}
+    this._qBytes = 0;
+    this._seq = 0;
+    this._notBefore = 0;
+    this._timer = null;
+    this._busy = null; // {done, resolve}
+    this._waiters = new Set();
+    this._agents = new Map();
+    this._lastUsed = 0;
+    this._prefixCacheKey = null;
+    this._prefixCache = "";
+    this._closePromise = null;
+    this._reporting = false;
+    this._liveRef = new WeakRef(this);
+    registerExitHook(this);
+  }
+
+  _prefix() {
+    const key = String(this._client.apiKey);
+    if (this._prefixCacheKey !== key) {
+      this._prefixCacheKey = key;
+      this._prefixCache = `{"ezkey":${jsonString(key)},"data":[`;
+      this._prefixCacheBytes = Buffer.byteLength(this._prefixCache, "utf8");
+    }
+    return this._prefixCache;
+  }
+
+  _prefixBytes() {
+    this._prefix();
+    return this._prefixCacheBytes;
+  }
+
+  /** Queue one point. True when queued, false when refused (counted failed). */
+  async add(stat, field, number) {
+    const num = numberJson(number);
+    if (!validStatName(stat)) {
+      return this._refuse("stat name is not valid (letters, numbers, spaces, dot, underscore, "
+        + "hyphen; at most 128 characters)");
+    }
+    if (num === null) {
+      return this._refuse(`${field} is not a finite number of magnitude 1e15 or less`);
+    }
+    if (this._closed) return this._refuse("client is closed");
+    const item = `{"stat":${jsonString(stat)},"${field}":${num}}`;
+    const bytes = Buffer.byteLength(item, "utf8"); // UTF-8 bytes, as the references count them
+    if (this._prefixBytes() + bytes + 2 > MAX_BATCH_BYTES) {
+      return this._refuse("point is too large for one request");
+    }
+    if (this._queue.length >= MAX_BUFFER_POINTS) {
+      const old = this._queue.shift();
+      this._qBytes -= old.bytes;
+      this._counts.dropped += 1;
+    }
+    this._seq += 1;
+    this._queue.push({ at: monotonic(), seq: this._seq, data: item, bytes });
+    this._qBytes += bytes;
+    this._schedule();
+    return true;
+  }
+
+  _refuse(why) {
+    this._counts.failed += 1;
+    this._report(`point not queued: ${why}`);
+    return false;
+  }
+
+  _ready() {
+    const n = this._queue.length;
+    if (n >= MAX_BATCH_POINTS) return true;
+    return this._prefixBytes() + this._qBytes + Math.max(n - 1, 0) + 2 > MAX_BATCH_BYTES;
+  }
+
+  /** A batch should go out now: full, past the byte limit, or its oldest point is 1 s old. */
+  _due() {
+    if (!this._queue.length) return false;
+    return this._ready() || monotonic() - this._queue[0].at >= FLUSH_INTERVAL_MS;
+  }
+
+  _takeBatch(upTo = Infinity) {
+    if (!this._queue.length) return null;
+    const prefix = this._prefix();
+    const parts = [prefix];
+    let size = this._prefixBytes() + 2;
+    let n = 0;
+    const items = [];
+    while (this._queue.length && n < MAX_BATCH_POINTS) {
+      const it = this._queue[0];
+      if (it.seq > upTo) break;
+      const extra = it.bytes + (n ? 1 : 0);
+      if (n && size + extra > MAX_BATCH_BYTES) break;
+      this._queue.shift();
+      this._qBytes -= it.bytes;
+      items.push(it);
+      if (n) parts.push(",");
+      parts.push(it.data);
+      size += extra;
+      n += 1;
+    }
+    if (n === 0) return null; // a batch with no points is never sent
+    parts.push("]}");
+    return { body: parts.join(""), n, items };
+  }
+
+  _restore(items) {
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      this._queue.unshift(items[i]);
+      this._qBytes += items[i].bytes;
+    }
+  }
+
+  _schedule() {
+    if (this._closed || this._closing) return;
+    if (this._timer) {
+      // A full batch must not wait for the 1 s timer.
+      if (this._queue.length && this._ready()) {
+        clearTimeout(this._timer);
+        this._timer = null;
+        this._backgroundSend().catch(() => {});
+      }
+      return;
+    }
+    let wait = 0;
+    if (this._queue.length && !this._ready()) {
+      wait = Math.max(0, this._queue[0].at + FLUSH_INTERVAL_MS - monotonic());
+    }
+    const t = setTimeout(() => {
+      this._timer = null;
+      this._backgroundSend().catch(() => {});
+    }, wait);
+    if (t.unref) t.unref(); // never keeps the process alive: beforeExit flushes instead
+    this._timer = t;
+  }
+
+  async _backgroundSend() {
+    if (this._closed || this._closing || this._busy) return;
+    try {
+      await this._withSendLock(null, async () => {
+        // Readiness is tested before every take, the first included: one batch per call, then
+        // the wait is evaluated again, as Python _run and Go run/sendNext do.
+        if (this._closed || this._closing || !this._due()) return;
+        const batch = this._takeBatch();
+        if (!batch) return;
+        await this._deliver(batch.body, batch.n, null);
+      });
+    } catch {
+      // Counted inside; a background sender never throws into the app.
+    }
+    if (this._queue.length && !this._closed) this._schedule();
+  }
+
+  /** Sends every point queued so far, for at most `timeoutMs` ms. */
+  async flush(timeoutMs) {
+    const budget = budgetMs(this._client.timeoutMs, timeoutMs);
+    const deadline = monotonic() + budget;
+    const upTo = this._seq; // points recorded later are not this flush's business
+    await this._withSendLock(deadline, async () => {
+      while (!this._closed && !this._closing) {
+        const batch = this._takeBatch(upTo);
+        if (!batch) return;
+        const result = await this._deliver(batch.body, batch.n, deadline);
+        if (!result.started) {
+          this._restore(batch.items); // the budget ran out before anything was sent
+          return;
+        }
+      }
+    });
+  }
+
+  /** Sends what is still queued, for at most `timeoutMs` ms, then stops. Never rejects. */
+  close(timeoutMs) {
+    if (this._closePromise) return this._closePromise;
+    this._closePromise = this._close(timeoutMs);
+    return this._closePromise;
+  }
+
+  async _close(timeoutMs) {
+    const budget = budgetMs(this._client.timeoutMs, timeoutMs);
+    this._closed = true;
+    this._closing = true;
+    this._deadline = monotonic() + budget;
+    if (this._timer) {
+      clearTimeout(this._timer);
+      this._timer = null;
+    }
+    this._wakeAll();
+    // Every wait ends at the close deadline. A request already under way may have no timeout of
+    // its own (timeout 0): it is destroyed at the deadline, so close keeps its budget.
+    if (this._busy) {
+      const left = this._deadline - monotonic();
+      if (left > 0) await Promise.race([this._busy.done, this._sleep(left, true)]);
+      if (this._busy) {
+        // Still sending when the budget ended: what is queued behind it will not go out.
+        const queued = this._queue.length;
+        this._queue = [];
+        this._qBytes = 0;
+        if (queued > 0) this._fail(queued, "the client was closed before they could go");
+        this._abortActive();
+        await Promise.race([this._busy.done, this._sleep(100, true)]);
+        this._dropConnections();
+        this._leaveLive();
+        return;
+      }
+    }
+    try {
+      await this._withSendLock(this._deadline, async () => {
+        while (true) {
+          const batch = this._takeBatch();
+          if (!batch) return;
+          const result = await this._deliver(batch.body, batch.n, this._deadline);
+          if (!result.started) this._restore(batch.items); // nothing was sent: back to the front
+          if (!result.started || monotonic() >= this._deadline) return;
+        }
+      });
+    } catch {
+      // Never reject out of close().
+    }
+    // What is still queued cannot go out now: count it instead of losing it silently.
+    const left = this._queue.length;
+    if (left > 0) {
+      this._queue = [];
+      this._qBytes = 0;
+      this._fail(left, "the client was closed before they could go");
+    }
+    this._dropConnections();
+    this._leaveLive();
+  }
+
+  _leaveLive() {
+    LIVE.delete(this._liveRef);
+  }
+
+  /** Ends the request that is under way, so a close deadline is kept. */
+  _abortActive() {
+    const req = this._active;
+    if (!req) return;
+    try { req.destroy(new Error("the client was closed")); } catch { /* already gone */ }
+  }
+
+  _dropConnections() {
+    for (const agent of this._agents.values()) {
+      try { agent.destroy(); } catch { /* already closed */ }
+    }
+    this._agents.clear();
+    this._lastUsed = 0;
+  }
+
+  // -- one batch on the wire ---------------------------------------------------------------
+
+  async _withSendLock(deadline, fn) {
+    while (this._busy) {
+      if (deadline !== null) {
+        const left = deadline - monotonic();
+        if (left <= 0) return undefined; // the sender holds it: the points stay queued
+        await Promise.race([this._busy.done, this._sleep(Math.min(left, 100), true)]);
+      } else {
+        await this._busy.done;
+      }
+    }
+    let resolve;
+    const done = new Promise((r) => { resolve = r; });
+    this._busy = { done, resolve };
+    try {
+      return await fn();
+    } finally {
+      this._busy = null;
+      resolve();
+      this._wakeAll();
+      if (!this._closed && this._queue.length) this._schedule();
+    }
+  }
+
+  async _deliver(body, n, deadline) {
+    let tries = 0;
+    while (true) {
+      const maySend = await this._waitUntil(this._notBefore, deadline);
+      if (!maySend) {
+        if (deadline !== null && !this._closing) return { started: false }; // nothing was sent
+        this._fail(n, "the client was closed while it waited");
+        return { started: true };
+      }
+      tries += 1;
+      const out = await this._post(body, this._attemptTimeout(deadline));
+      if (out.class === "accepted") {
+        this._counts.sent += n;
+        return { started: true };
+      }
+      let detail = out.detail;
+      if (out.class === "retry_after" || out.class === "connect_fail") {
+        this._notBefore = monotonic() + out.wait + Math.random() * 1000;
+        if (tries < MAX_TRIES) continue;
+        detail = `${detail} (${tries} tries)`;
+      }
+      this._fail(n, detail);
+      return { started: true };
+    }
+  }
+
+  async _waitUntil(when, deadline) {
+    while (true) {
+      const now = monotonic();
+      let limit = null;
+      if (this._closing) limit = this._deadline;
+      if (deadline !== null && (limit === null || deadline < limit)) limit = deadline;
+      if (limit !== null && (now >= limit || when > limit)) return now >= when && now < limit;
+      if (now >= when) return true;
+      const left = when - now;
+      const untilLimit = limit === null ? Infinity : limit - now;
+      await this._sleep(Math.min(left, untilLimit, 250), deadline !== null || this._closing);
+    }
+  }
+
+  _attemptTimeout(deadline) {
+    const limit = requestTimeoutMs(this._client.timeoutMs);
+    if (deadline === null) return limit;
+    const left = deadline - monotonic();
+    if (left <= 0) return 1;
+    return limit === null ? left : Math.min(limit, left);
+  }
+
+  _sleep(ms, ref) {
+    return new Promise((resolve) => {
+      let t;
+      const done = () => {
+        clearTimeout(t);
+        this._waiters.delete(done);
+        resolve();
+      };
+      t = setTimeout(done, ms);
+      if (!ref && t.unref) t.unref();
+      this._waiters.add(done);
+    });
+  }
+
+  _wakeAll() {
+    const waiters = [...this._waiters];
+    this._waiters.clear();
+    for (const w of waiters) w();
+  }
+
+  _agent(protocol, mod) {
+    if (this._lastUsed && monotonic() - this._lastUsed > KEEPALIVE_IDLE_MS) this._dropConnections();
+    let agent = this._agents.get(protocol);
+    if (!agent) {
+      agent = new mod.Agent({ keepAlive: true, maxSockets: 1, maxFreeSockets: 1 });
+      this._agents.set(protocol, agent);
+    }
+    return agent;
+  }
+
+  _batchUrl() {
+    return `${this._client.baseUrl}/api/ez`;
+  }
+
+  /** Sends one batch and sorts the answer into an outcome class. Never rejects. */
+  async _post(body, timeout) {
+    let url;
+    try {
+      url = new URL(this._batchUrl());
+    } catch {
+      return { class: "failed", detail: "base URL is not valid" };
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      return { class: "failed", detail: "base URL is not an http(s) URL" };
+    }
+    // The module first: a missing one is reported as such, never as a bad base URL.
+    let mod;
+    try {
+      mod = await loadHttp(url.protocol);
+    } catch {
+      return { class: "failed", detail: "the http module could not be loaded" };
+    }
+    let agent;
+    try {
+      agent = this._agent(url.protocol, mod);
+    } catch {
+      return { class: "failed", detail: "the http module could not be loaded" };
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      let timedOut = false;
+      let connected = false; // did the socket reach the server before anything was sent?
+      let hardTimer = null;
+      const finish = (out) => {
+        if (settled) return;
+        settled = true;
+        if (hardTimer !== null) clearTimeout(hardTimer);
+        this._active = null;
+        resolve(out);
+      };
+      const req = mod.request(url, {
+        method: "POST",
+        agent,
+        headers: {
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+          "X-EzStat-Strict": "1",
+          "User-Agent": USER_AGENT,
+        },
+      }, (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("error", () => finish({ class: "failed", detail: "the answer could not be read" }));
+        res.on("end", () => {
+          this._lastUsed = monotonic();
+          finish(this._sort(res.statusCode, Buffer.concat(chunks).toString("utf8"),
+            res.headers["retry-after"]));
+        });
+      });
+      this._active = req; // close() ends it at its deadline
+      req.on("socket", (socket) => {
+        if (req.reusedSocket || !socket.connecting) {
+          connected = true;
+          return;
+        }
+        socket.on(url.protocol === "https:" ? "secureConnect" : "connect", () => {
+          connected = true;
+        });
+      });
+      if (timeout !== null) {
+        // A socket inactivity timer is not a deadline: name lookup, a connect and a trickling
+        // answer can all outrun it. This timer ends the attempt whatever the phase.
+        hardTimer = setTimeout(() => {
+          timedOut = true;
+          req.destroy(new Error("timeout"));
+        }, timeout);
+        if (hardTimer.unref) hardTimer.unref(); // never keeps the process alive
+      }
+      req.on("error", (err) => {
+        this._dropConnections();
+        if (!connected) {
+          // Nothing was sent, whatever the code says: a connect failure, a timeout during the
+          // connect and a TLS handshake failure included, is tried again.
+          return finish({
+            class: "connect_fail",
+            detail: `could not connect (${timedOut ? "timeout" : err.code || err.message})`,
+            wait: CONNECT_RETRY_WAIT_MS,
+          });
+        }
+        if (timedOut) {
+          return finish({ class: "failed", detail: "timed out after sending; not retried, it may already be stored" });
+        }
+        return finish({
+          class: "failed",
+          detail: "connection lost after sending; not retried, it may already be stored",
+        });
+      });
+      req.on("close", () => {
+        // A request closed any other way must not hold the send lock for ever.
+        finish({
+          class: "failed",
+          detail: "the connection closed before an answer; not retried, it may already be stored",
+        });
+      });
+      req.end(body);
+    });
+  }
+
+  _sort(status, text, retryAfterHeader) {
+    if (status >= 200 && status < 300) {
+      if (isErrorAnswer(text)) return { class: "failed", detail: `HTTP ${status} with an error answer` };
+      return { class: "accepted", detail: "" };
+    }
+    if (status === 429 || status === 503) {
+      const seconds = parseRetryAfter(retryAfterHeader);
+      if (seconds !== null) return { class: "retry_after", detail: `HTTP ${status}`, wait: seconds * 1000 };
+    }
+    return { class: "failed", detail: `HTTP ${status}` };
+  }
+
+  _fail(n, why) {
+    this._counts.failed += n;
+    this._report(`batch of ${n} point${n === 1 ? "" : "s"} not sent: ${why}`);
+  }
+
+  _report(message) {
+    if (typeof this._client.onError !== "function") return; // silent, as the references are
+    if (this._reporting) return; // a handler that records points cannot recurse for ever
+    this._reporting = true;
+    try {
+      const err = new Error(redact(message, this._client.apiKey));
+      err.code = "EZSTAT_BATCH";
+      this._client.onError(err);
+    } catch {
+      // An error handler must never turn a lost point into a crash.
+    } finally {
+      this._reporting = false;
+    }
+  }
+}
+
+// --- the client -----------------------------------------------------------------------------
+
 export class EzStat {
   /**
    * @param {string} apiKey
-   * @param {{baseUrl?: string, timeoutMs?: number, fetch?: typeof fetch, strict?: boolean}} [opts]
+   * @param {{baseUrl?: string, timeoutMs?: number, fetch?: typeof fetch, strict?: boolean,
+   *          batch?: boolean, onError?: (err: Error) => void}} [opts]
    *   `strict: true` sends `X-EzStat-Strict: 1`, so a rejected write is a real HTTP
    *   error (429 when the datapoint quota is exceeded) instead of HTTP 200.
    *   Either way, a 200 body with `status: "error"` is treated as a failure.
+   *   `batch: true` keeps points in memory and sends them together (see the README).
    */
   constructor(apiKey, opts = {}) {
     if (!apiKey) throw new Error("EzStat: apiKey is required (get one at https://ezstat.dev)");
@@ -37,13 +842,30 @@ export class EzStat {
     this.timeoutMs = opts.timeoutMs ?? 5000;
     this.strict = Boolean(opts.strict);
     this._fetch = opts.fetch ?? globalThis.fetch;
+    this.onError = typeof opts.onError === "function" ? opts.onError : null;
+    this._counts = { sent: 0, failed: 0, dropped: 0 };
+    // Batching needs Node's http/https and its exit hook: without them (a browser, an edge
+    // runtime) batching is off and points go one by one, as in 0.1.0.
+    this._batcher = opts.batch && hasExitHooks() ? new Batcher(this) : null;
   }
 
-  /** Add to a counter stat (created on first write). */
-  count(stat, count = 1, opts = {}) { return this._ez(stat, { count: String(count) }, opts); }
+  /** Add to a counter stat (created on first write). With batching on, resolves true when queued. */
+  count(stat, count = 1, opts = {}) {
+    if (this._batcher && !opts.timestamp && !opts.ikey) return this._batcher.add(stat, "count", count);
+    return this._ez(stat, { count: String(count) }, opts).then(
+      (data) => { this._tally(true); return data; },
+      (err) => { this._tally(false); throw err; },
+    );
+  }
 
-  /** Record a value on a value stat (created on first write). */
-  value(stat, value, opts = {}) { return this._ez(stat, { value: String(value) }, opts); }
+  /** Record a value on a value stat (created on first write). With batching on, resolves true when queued. */
+  value(stat, value, opts = {}) {
+    if (this._batcher && !opts.timestamp && !opts.ikey) return this._batcher.add(stat, "value", value);
+    return this._ez(stat, { value: String(value) }, opts).then(
+      (data) => { this._tally(true); return data; },
+      (err) => { this._tally(false); throw err; },
+    );
+  }
 
   /**
    * Write many points in one request. The body is
@@ -57,6 +879,25 @@ export class EzStat {
       headers: { "Content-Type": "application/json", ...this._strictHeaders() },
       body: JSON.stringify({ ezkey: this.apiKey, data }),
     });
+  }
+
+  /** With batching on: send every point queued so far, for at most `timeoutMs` ms. */
+  async flush(timeoutMs) {
+    if (this._batcher) await this._batcher.flush(timeoutMs);
+  }
+
+  /** With batching on: send what is still queued, for at most `timeoutMs` ms, then stop. */
+  async close(timeoutMs) {
+    if (this._batcher) await this._batcher.close(timeoutMs);
+  }
+
+  /** How many points were sent, failed and dropped so far. */
+  stats() {
+    return { sent: this._counts.sent, failed: this._counts.failed, dropped: this._counts.dropped };
+  }
+
+  _tally(ok) {
+    this._counts[ok ? "sent" : "failed"] += 1;
   }
 
   /** List the account's stats (v1 API). */
@@ -108,10 +949,15 @@ export class EzStat {
     const res = await this._fetch(url, { ...init, signal: AbortSignal.timeout(this.timeoutMs) });
     const text = await res.text();
     let data; try { data = JSON.parse(text); } catch { data = text; }
-    const msg = messageFrom(data);
+    const cleanBody = redactDeep(data, this.apiKey);
+    const msg = messageFrom(cleanBody);
     const ezFailed = data && typeof data === "object" && data.status === "error";
     if (!res.ok || ezFailed) {
-      throw new EzStatError(`EzStat ${res.status}: ${msg ?? text.slice(0, 200)}`, res.status, data, msg);
+      // The API key never appears in an error message (a server can echo it): redact first,
+      // then cut to 200 characters. An object or array msg is redacted too.
+      const shown = msg ?? redact(text, this.apiKey).slice(0, 200);
+      const message = redact(`EzStat ${res.status}: ${shown}`, this.apiKey);
+      throw new EzStatError(message, res.status, cleanBody, msg);
     }
     return data;
   }
