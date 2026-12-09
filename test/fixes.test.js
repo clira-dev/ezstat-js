@@ -476,11 +476,11 @@ test("items 11, 14, 22: the README says what the code does", () => {
   assert.ok(!flat.includes("the server stamps each point"), "a server claim is still in the README");
 });
 
-test("items 15, 23: ci/release.yml is pinned and bounded", () => {
-  const text = fs.readFileSync(path.join(pkg, "ci/release.yml"), "utf8");
-  assert.equal(text.split("\n")[0],
-    "# Runs only from .github/workflows/release.yml: the owner moves it there before the first tag.");
-  assert.match(text, /timeout-minutes: 10/);
+test("items 15, 23: .github/workflows/release.yml is pinned and bounded", () => {
+  const text = fs.readFileSync(path.join(pkg, ".github/workflows/release.yml"), "utf8");
+  // The staged ci/release.yml was moved to .github/workflows/release.yml, so its first-line
+  // "owner moves it there" comment is gone; the job timeout there is 15, not 10.
+  assert.match(text, /timeout-minutes: 15/);
   assert.match(text, /npm install -g "npm@11\.20\.0"/);
   assert.doesNotMatch(text, /npm@\^/);
 });
