@@ -1,9 +1,9 @@
-// EzStat client 0.2.0: zero dependencies, Node >= 18 (the per-point path also runs in Deno, Bun,
+// EzStat client 0.2.1: zero dependencies, Node >= 18 (the per-point path also runs in Deno, Bun,
 // edge runtimes and browsers; opt-in batching uses the Node http/https keep-alive agent).
 // API reference: https://ezstat.dev/docs
 const STAT_RE = /^[A-Za-z0-9 ._-]{1,128}$/;
 
-export const VERSION = "0.2.0";
+export const VERSION = "0.2.1";
 export const MAX_BATCH_POINTS = 100;
 export const MAX_BATCH_BYTES = 7 * 1024;
 export const FLUSH_INTERVAL_MS = 1000;
@@ -11,7 +11,7 @@ export const MAX_BUFFER_POINTS = 10000;
 export const MAX_TRIES = 3;
 export const CONNECT_RETRY_WAIT_MS = 1000;
 export const MAX_RETRY_AFTER = 300;
-export const USER_AGENT = "ezstat-js/0.2.0";
+export const USER_AGENT = "ezstat-js/0.2.1";
 const KEEPALIVE_IDLE_MS = 30000;
 
 export class EzStatError extends Error {
@@ -226,6 +226,20 @@ function redactDeep(value, key) {
       .map(([k, v]) => [redact(k, key), redactDeep(v, key)]));
   }
   return value;
+}
+
+// A fetch called with `redirect: "error"` throws a TypeError ("fetch failed", cause
+// "unexpected redirect") instead of returning the 3xx answer.
+function isRedirectError(err) {
+  for (let e = err, depth = 0; e && depth < 4; e = e.cause, depth += 1) {
+    if (typeof e.message === "string" && /unexpected redirect/i.test(e.message)) return true;
+  }
+  return false;
+}
+
+function redirectRefused(apiKey, status) {
+  const code = status >= 300 && status < 400 ? ` (HTTP ${status})` : "";
+  return new EzStatError(redact(`EzStat: the redirect was refused${code}`, apiKey), status || undefined);
 }
 
 function isErrorAnswer(text) {
@@ -946,7 +960,22 @@ export class EzStat {
   }
 
   async _send(url, init) {
-    const res = await this._fetch(url, { ...init, signal: AbortSignal.timeout(this.timeoutMs) });
+    // Redirects are not followed. With fetch's default `redirect: "follow"`, a 307 or 308 answer
+    // to a POST is re-sent, with the key in the body, to the redirect target, and a same-origin
+    // redirect keeps the Authorization header. `redirect: "manual"` is set after `init`, so it
+    // reaches a custom fetch too. A 3xx answer, an opaque redirect (browsers), or a fetch that
+    // reports it followed a redirect anyway is refused as an EzStatError.
+    let res;
+    try {
+      res = await this._fetch(url, { ...init, redirect: "manual", signal: AbortSignal.timeout(this.timeoutMs) });
+    } catch (err) {
+      if (isRedirectError(err)) throw redirectRefused(this.apiKey, 0);
+      throw err;
+    }
+    if (res.type === "opaqueredirect" || res.redirected || (res.status >= 300 && res.status < 400)) {
+      try { await res.body?.cancel(); } catch { /* the answer is not used */ }
+      throw redirectRefused(this.apiKey, res.status);
+    }
     const text = await res.text();
     let data; try { data = JSON.parse(text); } catch { data = text; }
     const cleanBody = redactDeep(data, this.apiKey);
