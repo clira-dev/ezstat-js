@@ -1,6 +1,7 @@
 // A raw HTTP/1.1 server on 127.0.0.1 that records requests and plays scripted answers.
 // Nothing here leaves the machine.
 import http from "node:http";
+import zlib from "node:zlib";
 
 export const KEY = "ezk_test_9f3c2a+key/with=odd&chars";
 export const OK = '{"status":200,"msg":"ok"}';
@@ -32,12 +33,17 @@ export class Stub {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
-      const body = Buffer.concat(chunks).toString("utf8");
+      const raw = Buffer.concat(chunks);
+      // A zstd body (Content-Encoding: zstd) is decoded, as the server does with decoding on.
+      const zstd = req.headers["content-encoding"] === "zstd";
+      const body = (zstd ? zlib.zstdDecompressSync(raw) : raw).toString("utf8");
       const record = {
         method: req.method,
         url: req.url,
         headers: req.headers,
         body,
+        zstd,
+        wireBytes: raw.length,
         t: performance.now(),
         items: () => JSON.parse(body).data,
       };

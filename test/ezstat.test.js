@@ -14,8 +14,11 @@ import { Stub, KEY, OK, keyForms, sleep, closedPortUrl } from "./helpers.js";
 const here = path.dirname(fileURLToPath(import.meta.url));
 
 function client(stub, opts = {}) {
-  return new EzStat(KEY, { baseUrl: stub.url, timeoutMs: 2000, batch: true, ...opts });
+  return new EzStat(KEY, { baseUrl: stub.url, timeoutMs: 2000, batch: true, backoffBaseMs: 50, ...opts });
 }
+
+const IKEY_RE = /^[A-Za-z0-9_-]{1,32}$/;
+const plain = (p) => { const o = { ...p }; delete o.t; delete o.ikey; return o; };
 
 async function withStub(t, run) {
   const stub = await new Stub().start();
@@ -26,7 +29,7 @@ async function withStub(t, run) {
 // -- the per-point path is unchanged ---------------------------------------------------------
 
 test("per-point path sends 0.1.0's requests", async (t) => withStub(t, async (stub) => {
-  const ez = new EzStat(KEY, { baseUrl: stub.url, timeoutMs: 2000 });
+  const ez = new EzStat(KEY, { batch: false, baseUrl: stub.url, timeoutMs: 2000 });
   await ez.count("page_views");
   await ez.value("load_time", 42.5);
   await ez.count("signups", 5);
@@ -45,7 +48,7 @@ test("per-point path sends 0.1.0's requests", async (t) => withStub(t, async (st
 
 test("per-point path keeps 0.1.0's error surface", async (t) => withStub(t, async (stub) => {
   stub.script.push({ status: 500, headers: {}, body: '{"msg":"nope"}' });
-  const ez = new EzStat(KEY, { baseUrl: stub.url, timeoutMs: 2000 });
+  const ez = new EzStat(KEY, { batch: false, baseUrl: stub.url, timeoutMs: 2000 });
   await assert.rejects(ez.count("x"), (err) => {
     assert.ok(err instanceof EzStatError);
     assert.equal(err.status, 500);
@@ -62,7 +65,7 @@ test("per-point path keeps 0.1.0's error surface", async (t) => withStub(t, asyn
 }));
 
 test("strict per-point sends the strict header", async (t) => withStub(t, async (stub) => {
-  const ez = new EzStat(KEY, { baseUrl: stub.url, timeoutMs: 2000, strict: true });
+  const ez = new EzStat(KEY, { batch: false, baseUrl: stub.url, timeoutMs: 2000, strict: true });
   await ez.count("s");
   const [req] = await stub.waitRequests(1);
   assert.equal(req.headers["x-ezstat-strict"], "1");
@@ -70,55 +73,85 @@ test("strict per-point sends the strict header", async (t) => withStub(t, async 
 
 // -- batch triggers --------------------------------------------------------------------------
 
-test("a batch goes out at 100 points without waiting for the timer", async (t) => withStub(t, async (stub) => {
+test("a full batch goes out at once, without waiting for the flush timer", async (t) => withStub(t, async (stub) => {
   const ez = client(stub);
   const t0 = performance.now();
-  for (let i = 0; i < 100; i += 1) assert.equal(await ez.count(`size_${i}`), true);
+  for (let i = 0; i < MAX_BATCH_POINTS; i += 1) assert.equal(await ez.count(`size_${i}`), true);
   const [req] = await stub.waitRequests(1, 2000);
-  assert.ok(req.t - t0 < 500, "a full batch must not wait for the 1 s timer");
+  assert.ok(req.t - t0 < 500, "a full batch must not wait for the 10 s timer");
   const body = JSON.parse(req.body);
   assert.equal(body.ezkey, KEY);
-  assert.deepEqual(body.data.map((p) => p.stat), Array.from({ length: 100 }, (_, i) => `size_${i}`));
-  assert.deepEqual(body.data[0], { stat: "size_0", count: 1 });
-  assert.equal(await stub.waitStoredPoints(100), 100);
+  assert.match(body.batch, /^[0-9a-f]{32}:1$/);
+  assert.ok(body.data.length > 0 && body.data.length <= MAX_BATCH_POINTS, `${body.data.length} points`);
+  assert.ok(Buffer.byteLength(req.body) <= MAX_BATCH_BYTES);
+  const names = Array.from({ length: MAX_BATCH_POINTS }, (_, i) => `size_${i}`);
+  assert.deepEqual(body.data.map((p) => p.stat), names.slice(0, body.data.length));
+  assert.deepEqual(plain(body.data[0]), { stat: "size_0", count: 1 });
+  assert.ok(Number.isInteger(body.data[0].t) && Math.abs(body.data[0].t - Date.now() / 1000) < 5);
+  for (const p of body.data) assert.match(p.ikey, IKEY_RE);
+  assert.equal(new Set(body.data.map((p) => p.ikey)).size, body.data.length, "every point has its own ikey");
+  assert.equal(req.zstd, true, "a batch of 10 or more points is zstd-compressed");
+  assert.equal(req.headers["x-ez-batch-id"], body.batch);
+  await ez.flush(10000);
+  assert.equal(await stub.waitStoredPoints(MAX_BATCH_POINTS), MAX_BATCH_POINTS);
   await sleep(50);
-  assert.deepEqual(ez.stats(), { sent: 100, failed: 0, dropped: 0 });
+  assert.deepEqual(ez.stats(), { sent: MAX_BATCH_POINTS, failed: 0, dropped: 0 });
   await ez.close();
 }));
 
-test("a batch goes out at 7 KB, and every batch but the last is full", async (t) => withStub(t, async (stub) => {
+test("2,500 points split into requests of at most 1,000 points and MAX_BATCH_BYTES", async (t) => withStub(t, async (stub) => {
   const ez = client(stub);
-  const names = Array.from({ length: 200 }, (_, i) => `n${String(i).padStart(4, "0")}_` + "x".repeat(113));
+  const names = Array.from({ length: 2500 }, (_, i) => `n${String(i).padStart(4, "0")}_` + "x".repeat(113));
   for (const name of names) assert.equal(await ez.value(name, 1.25), true);
-  assert.equal(await stub.waitStoredPoints(200, 10000), 200);
+  await ez.flush(20000);
+  assert.equal(await stub.waitStoredPoints(2500, 20000), 2500);
   const reqs = stub.requests;
-  assert.ok(reqs.length > 3);
-  const itemLen = JSON.stringify({ stat: names[0], value: 1.25 }).length;
+  assert.ok(reqs.length > 1, "the points were split over several requests");
   for (const req of reqs) {
-    assert.ok(Buffer.byteLength(req.body) <= MAX_BATCH_BYTES, "a batch is at most 7 KB");
-    assert.ok(req.items().length < MAX_BATCH_POINTS);
-  }
-  for (const req of reqs.slice(0, -1)) {
-    assert.ok(Buffer.byteLength(req.body) + itemLen + 1 > MAX_BATCH_BYTES);
+    assert.ok(req.items().length <= MAX_BATCH_POINTS, `${req.items().length} points in one request`);
+    assert.ok(Buffer.byteLength(req.body) <= MAX_BATCH_BYTES);
   }
   assert.deepEqual(reqs.flatMap((r) => r.items().map((p) => p.stat)), names);
+  const tokens = reqs.map((r) => JSON.parse(r.body).batch);
+  assert.equal(new Set(tokens).size, reqs.length, "one token per request");
   await ez.close();
 }));
 
-test("a batch goes out after about one second", async (t) => withStub(t, async (stub) => {
-  const ez = client(stub);
+test("a batch goes out after about ten seconds", async (t) => withStub(t, async (stub) => {
+  // flushJitter 0: exactly the 10 s default (test/jitter041.test.js covers the 8-12 s band).
+  const ez = client(stub, { flushJitter: 0 });
   const t0 = performance.now();
   await ez.count("tick");
   await ez.count("tick", 2);
   await ez.value("gauge", 3.5);
-  const [req] = await stub.waitRequests(1, 3000);
-  assert.ok(req.t - t0 >= 900, `sent after ${req.t - t0} ms`);
-  assert.ok(req.t - t0 < 2500, `sent after ${req.t - t0} ms`);
-  assert.deepEqual(req.items(), [
+  const [req] = await stub.waitRequests(1, 13000);
+  assert.ok(req.t - t0 >= 9500, `sent after ${req.t - t0} ms`);
+  assert.ok(req.t - t0 < 12000, `sent after ${req.t - t0} ms`);
+  assert.deepEqual(req.items().map(plain), [
     { stat: "tick", count: 1 },
     { stat: "tick", count: 2 },
     { stat: "gauge", value: 3.5 },
   ]);
+  assert.equal(req.zstd, false, "fewer than 10 points go uncompressed");
+  await ez.close();
+}));
+
+test("a batch goes out when its oldest point has waited the flush interval", async (t) => withStub(t, async (stub) => {
+  // flushJitter 0: exactly the 500 ms asked for, no draw in the way.
+  const ez = client(stub, { flushIntervalMs: 500, flushJitter: 0 });
+  const t0 = performance.now();
+  await ez.count("tick");
+  await ez.count("tick", 2);
+  await ez.value("gauge", 3.5);
+  const [req] = await stub.waitRequests(1, 4000);
+  assert.ok(req.t - t0 >= 450, `sent after ${req.t - t0} ms`);
+  assert.ok(req.t - t0 < 2000, `sent after ${req.t - t0} ms`);
+  assert.deepEqual(req.items().map(plain), [
+    { stat: "tick", count: 1 },
+    { stat: "tick", count: 2 },
+    { stat: "gauge", value: 3.5 },
+  ]);
+  assert.equal(req.zstd, false, "fewer than 10 points go uncompressed");
   await ez.close();
 }));
 
@@ -176,61 +209,65 @@ test("503 with Retry-After as an HTTP date is honoured", async (t) => withStub(t
   await ez.close();
 }));
 
-test("Retry-After gives up after three tries", async (t) => withStub(t, async (stub) => {
+test("retries stop after MAX_TRIES tries", async (t) => withStub(t, async (stub) => {
   const busy = { status: 503, headers: { "Retry-After": "0" }, body: '{"status":"error","msg":"busy"}' };
-  stub.script.push(busy, busy, busy);
+  for (let i = 0; i < MAX_TRIES; i += 1) stub.script.push(busy);
   const lines = [];
-  const ez = client(stub, { onError: (e) => lines.push(e.message) });
+  const ez = client(stub, { onError: (e) => lines.push(e.message), timeoutMs: 20000 });
   await ez.count("r");
   await ez.flush();
   await sleep(300);
-  assert.equal(stub.requests.length, 3);
+  assert.equal(stub.requests.length, MAX_TRIES);
   assert.deepEqual(ez.stats(), { sent: 0, failed: 1, dropped: 0 });
-  assert.ok(lines.some((l) => l.includes("3 tries")), JSON.stringify(lines));
+  assert.ok(lines.some((l) => l.includes(`${MAX_TRIES} tries`)), JSON.stringify(lines));
+  assert.equal(new Set(stub.requests.map((r) => r.body)).size, 1, "every try sends the same body");
   await ez.close();
 }));
 
-test("a timeout is not retried", async (t) => withStub(t, async (stub) => {
+test("a timeout is retried with the same token and ikeys", async (t) => withStub(t, async (stub) => {
   stub.script.push("hang");
   const ez = client(stub, { timeoutMs: 500 });
   await ez.count("t");
-  await ez.flush();
-  await sleep(1200);
-  assert.equal(stub.requests.length, 1);
-  assert.deepEqual(ez.stats(), { sent: 0, failed: 1, dropped: 0 });
+  await ez.flush(5000);
+  await stub.waitRequests(2, 3000);
+  assert.equal(stub.requests[0].body, stub.requests[1].body);
+  assert.deepEqual(ez.stats(), { sent: 1, failed: 0, dropped: 0 });
   await ez.close();
 }));
 
-test("a reset connection is not retried", async (t) => withStub(t, async (stub) => {
+test("a reset connection is retried with the same body", async (t) => withStub(t, async (stub) => {
   stub.script.push("reset");
   const ez = client(stub);
   await ez.count("t");
   await ez.flush();
-  await sleep(1200);
-  assert.equal(stub.requests.length, 1);
-  assert.equal(ez.stats().failed, 1);
+  await stub.waitRequests(2, 3000);
+  assert.equal(stub.requests[0].body, stub.requests[1].body);
+  assert.equal(ez.stats().sent, 1);
   await ez.close();
 }));
 
-test("503 without Retry-After is not retried", async (t) => withStub(t, async (stub) => {
-  stub.script.push({ status: 503, headers: {}, body: '{"status":"error","msg":"do not retry"}' });
+test("502 without Retry-After is retried with backoff", async (t) => withStub(t, async (stub) => {
+  stub.script.push({ status: 502, headers: {}, body: '{"status":"error","msg":"busy"}' });
   const ez = client(stub);
   await ez.count("t");
   await ez.flush();
-  await sleep(1200);
-  assert.equal(stub.requests.length, 1);
-  assert.equal(ez.stats().failed, 1);
+  const [a, b] = await stub.waitRequests(2, 3000);
+  assert.ok(b.t - a.t >= 45, `retried after ${b.t - a.t} ms`);
+  assert.equal(ez.stats().sent, 1);
   await ez.close();
 }));
 
-test("429 without Retry-After is not retried", async (t) => withStub(t, async (stub) => {
-  stub.script.push({ status: 429, headers: {}, body: '{"status":"error","msg":"limit"}' });
+test("400, 401, 403, 404, 409 and 413 are not", async (t) => withStub(t, async (stub) => {
   const ez = client(stub);
-  await ez.count("t");
-  await ez.flush();
-  await sleep(1200);
-  assert.equal(stub.requests.length, 1);
-  assert.equal(ez.stats().failed, 1);
+  for (const status of [400, 401, 403, 404, 409, 413]) {
+    stub.requests.length = 0;
+    stub.script.push({ status, headers: {}, body: '{"status":"error","msg":"no"}' });
+    await ez.count("t");
+    await ez.flush();
+    await sleep(150);
+    assert.equal(stub.requests.length, 1, `HTTP ${status} was retried`);
+  }
+  assert.equal(ez.stats().failed, 6);
   await ez.close();
 }));
 
@@ -244,17 +281,18 @@ test("an error answer with HTTP 200 is a failure, not retried", async (t) => wit
   await ez.close();
 }));
 
-test("a batch that cannot connect is tried three times, about a second apart", async (t) => {
+test("a batch that cannot connect is tried MAX_TRIES times with growing waits", async (t) => {
   const lines = [];
-  const ez = new EzStat(KEY, { baseUrl: "http://127.0.0.1:9", timeoutMs: 8000, batch: true, onError: (e) => lines.push(e.message) });
+  const ez = new EzStat(KEY, { baseUrl: "http://127.0.0.1:9", timeoutMs: 8000, batch: true, backoffBaseMs: 100, onError: (e) => lines.push(e.message) });
   await ez.count("t");
   const started = performance.now();
   await ez.flush();
   const elapsed = performance.now() - started;
-  assert.ok(elapsed >= 2000, `three tries took ${elapsed} ms`);
-  assert.ok(elapsed < 8000, `three tries took ${elapsed} ms`);
+  // Waits: 100-200, 200-400, 400-800, 800-1600 ms.
+  assert.ok(elapsed >= 1500, `${MAX_TRIES} tries took ${elapsed} ms`);
+  assert.ok(elapsed < 8000, `${MAX_TRIES} tries took ${elapsed} ms`);
   assert.deepEqual(ez.stats(), { sent: 0, failed: 1, dropped: 0 });
-  assert.ok(lines.some((l) => l.includes("could not connect") && l.includes("3 tries")), JSON.stringify(lines));
+  assert.ok(lines.some((l) => l.includes("could not connect") && l.includes(`${MAX_TRIES} tries`)), JSON.stringify(lines));
   await ez.close();
 });
 
@@ -282,9 +320,16 @@ test("the request shape matches the references", async (t) => withStub(t, async 
   assert.equal(req.headers["content-type"], "application/json");
   assert.equal(req.headers["accept"], "application/json");
   assert.equal(req.headers["x-ezstat-strict"], "1");
-  assert.equal(req.headers["user-agent"], "ezstat-js/0.2.2");
+  assert.equal(req.headers["user-agent"], "ezstat-js/0.4.1");
   assert.equal(req.headers.connection, "keep-alive");
-  assert.equal(req.body, `{"ezkey":${JSON.stringify(KEY)},"data":[{"stat":"shape","count":1}]}`);
+  const body = JSON.parse(req.body);
+  assert.deepEqual(Object.keys(body), ["ezkey", "batch", "data"]);
+  assert.equal(body.ezkey, KEY);
+  assert.equal(req.headers["x-ez-batch-id"], body.batch);
+  assert.equal(req.headers["content-encoding"], undefined, "a single point goes uncompressed");
+  assert.deepEqual(Object.keys(body.data[0]), ["stat", "count", "t", "ikey"]);
+  assert.deepEqual(plain(body.data[0]), { stat: "shape", count: 1 });
+  assert.ok(req.body.startsWith(`{"ezkey":${JSON.stringify(KEY)},"batch":"`));
   await ez.close();
 }));
 
@@ -297,7 +342,8 @@ test("the API key never appears in a log line or an error", async (t) => withStu
     "hang",
     "reset",
   );
-  const ez = client(stub, { timeoutMs: 500, onError: (e) => lines.push(e.message) });
+  // One try per batch, so every failure is reported.
+  const ez = client(stub, { timeoutMs: 500, maxTries: 1, onError: (e) => lines.push(e.message) });
   for (let i = 0; i < 4; i += 1) {
     await ez.count(`s${i}`);
     await ez.flush();
@@ -311,7 +357,7 @@ test("the API key never appears in a log line or an error", async (t) => withStu
 
 test("the per-point error never carries the key", async (t) => withStub(t, async (stub) => {
   stub.script.push({ status: 401, headers: {}, body: `{"status":"error","msg":"rejected ${KEY}"}` });
-  const ez = new EzStat(KEY, { baseUrl: stub.url, timeoutMs: 2000 });
+  const ez = new EzStat(KEY, { batch: false, baseUrl: stub.url, timeoutMs: 2000 });
   await assert.rejects(ez.count("x"), (err) => {
     const text = `${err.message}\n${JSON.stringify(err.msg)}\n${JSON.stringify(err.body)}`;
     for (const form of keyForms(KEY)) assert.ok(!text.includes(form), `the key is in the error as ${form}`);
@@ -385,19 +431,19 @@ test("the stat name rule matches the server rule", () => {
   for (const [name, ok] of cases) assert.equal(validStatName(name), ok, JSON.stringify(name));
 });
 
-test("the batch endpoint is the references' and the version is 0.2.2", () => {
-  assert.equal(VERSION, "0.2.2");
-  assert.equal(USER_AGENT, "ezstat-js/0.2.2");
-  assert.equal(MAX_BATCH_POINTS, 100);
-  assert.equal(MAX_BATCH_BYTES, 7168);
-  assert.equal(MAX_TRIES, 3);
+test("the batch endpoint is the references' and the version is 0.4.1", () => {
+  assert.equal(VERSION, "0.4.1");
+  assert.equal(USER_AGENT, "ezstat-js/0.4.1");
+  assert.equal(MAX_BATCH_POINTS, 1000);
+  assert.equal(MAX_BATCH_BYTES, 65536);
+  assert.equal(MAX_TRIES, 5);
 });
 
 test("points still waiting are sent when the program ends normally", async (t) => withStub(t, async (stub) => {
   const index = pathToFileURL(path.join(here, "..", "index.js")).href;
   const script = `
 import { EzStat } from ${JSON.stringify(index)};
-const ez = new EzStat(${JSON.stringify(KEY)}, { baseUrl: ${JSON.stringify(stub.url)}, batch: true, timeoutMs: 2000 });
+const ez = new EzStat(${JSON.stringify(KEY)}, { baseUrl: ${JSON.stringify(stub.url)}, timeoutMs: 2000 });
 ez.count("exit_a");
 ez.value("exit_b", 2);
 `;
@@ -409,7 +455,7 @@ ez.value("exit_b", 2);
   const code = await new Promise((resolve) => child.on("close", resolve));
   assert.equal(code, 0, stderr);
   const [req] = await stub.waitRequests(1, 3000);
-  assert.deepEqual(req.items(), [{ stat: "exit_a", count: 1 }, { stat: "exit_b", value: 2 }]);
+  assert.deepEqual(req.items().map(plain), [{ stat: "exit_a", count: 1 }, { stat: "exit_b", value: 2 }]);
   assert.ok(!(stdout + stderr).includes(KEY), "the key is in the child's output");
 }));
 

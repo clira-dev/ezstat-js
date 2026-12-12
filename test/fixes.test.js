@@ -17,7 +17,7 @@ const pkg = path.join(here, "..");
 const indexHref = pathToFileURL(path.join(pkg, "index.js")).href;
 
 function client(stub, opts = {}) {
-  return new EzStat(KEY, { baseUrl: stub.url, timeoutMs: 2000, batch: true, ...opts });
+  return new EzStat(KEY, { baseUrl: stub.url, timeoutMs: 2000, batch: true, backoffBaseMs: 50, ...opts });
 }
 
 async function withStub(t, run) {
@@ -66,39 +66,41 @@ test("items 1, 2, 12: redact covers the key, quote, quote_plus, the form body an
 
 // -- item 3: the restore keeps the byte count -----------------------------------------------
 
-test("item 3: after a restore the byte count is right and the 7 KB trigger still fires", async (t) => withStub(t, async (stub) => {
+test("item 3: a put-back batch is kept whole and goes out first, byte for byte", async (t) => withStub(t, async (stub) => {
   stub.script.push({ status: 503, headers: { "Retry-After": "1" }, body: '{"status":"error"}' });
   const ez = client(stub, { timeoutMs: 200 });
   await ez.count("first");
   await ez.flush(); // the budget runs out in the Retry-After wait: the batch is put back
   assert.equal(stub.requests.length, 1);
   const b = ez._batcher;
-  assert.equal(b._queue.length, 1);
-  assert.equal(b._qBytes, Buffer.byteLength(b._queue[0].data, "utf8")); // this was NaN
-  assert.ok(Number.isFinite(b._qBytes));
-  const names = Array.from({ length: 60 }, (_, i) => `n${String(i).padStart(4, "0")}_` + "x".repeat(113));
-  for (const name of names) assert.equal(await ez.value(name, 1.25), true);
-  assert.ok(b._busy, "the 7 KB trigger starts a send at once, not on the 1 s timer");
-  const reqs = await stub.waitRequests(2, 3000);
-  assert.ok(reqs[1].items().length >= 50, `a byte-full batch: ${reqs[1].items().length} points`);
-  assert.ok(Buffer.byteLength(reqs[1].body, "utf8") <= MAX_BATCH_BYTES);
+  assert.equal(b._queue.length, 0);
+  // Kept whole: either still carried, or already taken again by the background sender, which
+  // waits out the Retry-After.
+  assert.ok(b._carry || b._busy, "the batch is carried whole");
+  if (b._carry) assert.equal(b._carry.tries, 1, "its tries so far still count");
+  await ez.count("second");
+  await ez.flush(3000);
+  const reqs = await stub.waitRequests(3, 4000);
+  assert.equal(reqs[1].body, reqs[0].body, "the same token and ikeys go again");
+  assert.deepEqual(reqs[2].items().map((p) => p.stat), ["second"]);
+  assert.notEqual(JSON.parse(reqs[2].body).batch, JSON.parse(reqs[0].body).batch);
   await ez.close();
 }));
 
 // -- item 4: close() does not lose a batch that never started --------------------------------
 
-test("item 4: close() puts a batch that did not start back at the front and counts it", async (t) => withStub(t, async (stub) => {
+test("item 4: close() keeps a batch that did not start and counts it", async (t) => withStub(t, async (stub) => {
   const lines = [];
   const ez = client(stub, { onError: (e) => lines.push(e.message) });
   await ez.count("kept");
   const b = ez._batcher;
   const restored = [];
   const realRestore = b._restore.bind(b);
-  b._restore = (items) => { restored.push(...items); return realRestore(items); };
+  b._restore = (batch) => { restored.push(batch); return realRestore(batch); };
   b._deliver = async () => ({ started: false }); // nothing was sent
   await ez.close();
-  assert.equal(restored.length, 1, "the batch goes back to the front");
-  assert.equal(restored[0].data, '{"stat":"kept","count":1}');
+  assert.equal(restored.length, 1, "the batch is kept");
+  assert.deepEqual(restored[0].items.map((i) => i.data.startsWith('{"stat":"kept","count":1,"t":')), [true]);
   assert.deepEqual(ez.stats(), { sent: 0, failed: 1, dropped: 0 }); // and is not lost silently
   assert.ok(lines.some((l) => l.includes("1 point")), JSON.stringify(lines));
   assert.equal(stub.requests.length, 0);
@@ -108,9 +110,9 @@ test("item 4: close() puts a batch that did not start back at the front and coun
 
 test("item 5: close() keeps its budget when a request is under way and never answers", async (t) => withStub(t, async (stub) => {
   stub.script.push("hang");
-  const ez = client(stub, { timeoutMs: 0 }); // the request itself has no timeout
+  const ez = client(stub, { timeoutMs: 0, flushIntervalMs: 100 }); // the request itself has no timeout
   await ez.count("h");
-  await stub.waitRequests(1, 3000); // the 1 s background timer sent it
+  await stub.waitRequests(1, 3000); // the flush timer sent it
   const started = performance.now();
   await ez.close(300);
   const elapsed = performance.now() - started;
@@ -131,8 +133,11 @@ test("item 6: a trickling answer ends at the deadline, not at a socket inactivit
   const elapsed = performance.now() - started;
   assert.ok(elapsed < 1200, `flush took ${elapsed} ms`);
   assert.equal(stub.requests.length, 1);
-  assert.deepEqual(ez.stats(), { sent: 0, failed: 1, dropped: 0 }); // not retried
-  await ez.close();
+  // The flush budget ended: the batch is kept for its retry, not counted failed yet.
+  assert.deepEqual(ez.stats(), { sent: 0, failed: 0, dropped: 0 });
+  await ez.close(2000);
+  assert.equal(ez.stats().sent, 1, "the retry carries the same body and is stored");
+  assert.equal(stub.requests[0].body, stub.requests[1].body);
 }));
 
 // -- item 7: byte sizes --------------------------------------------------------------------
@@ -140,19 +145,20 @@ test("item 6: a trickling answer ends at the deadline, not at a socket inactivit
 test("item 7: batch sizes are UTF-8 bytes, not UTF-16 units", async (t) => withStub(t, async (stub) => {
   const ez = client(stub);
   const b = ez._batcher;
-  const data = `{"stat":"${"ü".repeat(40)}","count":1}`; // 61 characters, 101 bytes
-  assert.ok(data.length < 100 && Buffer.byteLength(data, "utf8") > 100);
-  for (let i = 0; i < 100; i += 1) {
-    b._queue.push({ at: 0, seq: i + 1, data, bytes: Buffer.byteLength(data, "utf8") });
-    b._qBytes += Buffer.byteLength(data, "utf8");
+  const data = `{"stat":"${"ü".repeat(120)}","count":1,"t":1`; // 133 characters, 253 bytes
+  const bytes = Buffer.byteLength(data, "utf8") + 42;
+  for (let i = 0; i < 300; i += 1) {
+    b._queue.push({ at: 0, seq: i + 1, data, bytes });
+    b._qBytes += bytes;
   }
-  assert.ok(b._qBytes > MAX_BATCH_BYTES, `${b._qBytes} bytes are queued`);
-  assert.equal(b._ready(), true); // 100 points of 61 UTF-16 units are not 7 KB
+  assert.equal(b._ready(), true);
   const batch = b._takeBatch();
-  assert.ok(batch.n < MAX_BATCH_POINTS, `a batch holds ${batch.n} points`);
+  assert.ok(batch.n < 300, `the byte limit stopped the batch at ${batch.n} points`);
+  assert.ok(batch.n <= MAX_BATCH_POINTS);
   assert.ok(Buffer.byteLength(batch.body, "utf8") <= MAX_BATCH_BYTES);
   assert.equal(JSON.parse(batch.body).data.length, batch.n);
-  assert.ok(batch.body.startsWith(`{"ezkey":${JSON.stringify(KEY)},"data":[`));
+  assert.ok(batch.body.startsWith(`{"ezkey":${JSON.stringify(KEY)},"batch":"`));
+  assert.equal(b._queue.length, 300 - batch.n, "the rest stays queued");
   b._queue.length = 0;
   b._qBytes = 0;
   await ez.close();
@@ -162,7 +168,7 @@ test("item 7: batch sizes are UTF-8 bytes, not UTF-16 units", async (t) => withS
 
 test("item 8: flush() never posts an empty batch", async (t) => withStub(t, async (stub) => {
   stub.script.push({ status: 200, headers: {}, body: OK, delay: 400 });
-  const ez = client(stub, { timeoutMs: 3000 });
+  const ez = client(stub, { timeoutMs: 3000, flushIntervalMs: 300 });
   await ez.count("a");
   const flushing = ez.flush(); // takes the batch and waits for the slow answer
   await sleep(20);
@@ -174,37 +180,57 @@ test("item 8: flush() never posts an empty batch", async (t) => withStub(t, asyn
   for (const req of stub.requests) {
     assert.ok(JSON.parse(req.body).data.length > 0, "an empty batch was posted");
   }
-  const reqs = await stub.waitRequests(2, 2000);
-  assert.deepEqual(reqs[1].items(), [{ stat: "b", count: 1 }]);
+  const reqs = await stub.waitRequests(2, 4000);
+  assert.deepEqual(reqs[1].items().map((p) => ({ stat: p.stat, count: p.count })), [{ stat: "b", count: 1 }]);
   await ez.close();
 }));
 
 // -- item 9: one batch per background send, then the wait is evaluated again ----------------
 
-test("item 9: 250 points at once give 100 and 100 at once and 50 after about a second", async (t) => withStub(t, async (stub) => {
-  const ez = client(stub);
-  for (let i = 0; i < 250; i += 1) assert.equal(await ez.count(`p${i}`), true);
-  await stub.waitRequests(2, 1000);
-  await sleep(300);
-  assert.deepEqual(stub.requests.map((r) => r.items().length), [100, 100]);
-  const third = await stub.waitRequests(3, 2000);
-  assert.equal(third[2].items().length, 50);
+test("item 9: 2,500 points at once give full batches at once and the rest after the drawn wait", async (t) => withStub(t, async (stub) => {
+  const ez = client(stub); // the 10 s default, spread by flushJitter
+  for (let i = 0; i < 2500; i += 1) assert.equal(await ez.count(`p${i}`), true);
+  const loopEnd = performance.now();
+  await stub.waitRequests(2, 3000);
+  await sleep(200);
+  const early = stub.requests.map((r) => r.items().length);
+  assert.ok(early.length >= 2 && early.length <= 4, `requests: ${JSON.stringify(early)}`);
+  for (const n of early) assert.ok(n > 0 && n <= MAX_BATCH_POINTS, `requests: ${JSON.stringify(early)}`);
+  const reqs = await stub.waitRequests(early.length + 1, 14000); // the timed wait is 8-12 s (flushJitter)
+  const tail = reqs.at(-1);
+  assert.ok(tail.t - loopEnd >= 7500, `the rest went out after ${tail.t - loopEnd} ms`);
+  assert.ok(tail.t - loopEnd < 13000, `the rest went out after ${tail.t - loopEnd} ms`);
+  assert.equal(reqs.reduce((sum, r) => sum + r.items().length, 0), 2500);
   await ez.close();
 }));
 
-test("item 9: points every 10 ms for 2 s give a few full batches, not many small ones", async (t) => withStub(t, async (stub) => {
-  const ez = client(stub);
+test("item 9: 2,500 points at once give full batches at once and the rest after the interval", async (t) => withStub(t, async (stub) => {
+  const ez = client(stub, { flushIntervalMs: 800, flushJitter: 0 });
+  for (let i = 0; i < 2500; i += 1) assert.equal(await ez.count(`p${i}`), true);
+  const loopEnd = performance.now();
+  await stub.waitRequests(2, 3000);
+  await sleep(200);
+  const early = stub.requests.map((r) => r.items().length);
+  assert.ok(early.length >= 2 && early.length <= 4, `requests: ${JSON.stringify(early)}`);
+  for (const n of early) assert.ok(n > 0 && n <= MAX_BATCH_POINTS, `requests: ${JSON.stringify(early)}`);
+  const reqs = await stub.waitRequests(early.length + 1, 5000);
+  const tail = reqs.at(-1);
+  assert.ok(tail.t - loopEnd >= 500, `the rest went out after ${tail.t - loopEnd} ms`);
+  assert.equal(reqs.reduce((sum, r) => sum + r.items().length, 0), 2500);
+  await ez.close();
+}));
+
+test("item 9: points every 10 ms for 2 s give a few batches, not one per point", async (t) => withStub(t, async (stub) => {
+  const ez = client(stub, { flushIntervalMs: 500 });
   for (let i = 0; i < 200; i += 1) {
     await ez.count(`p${i}`);
     await sleep(10);
   }
-  await stub.waitRequests(2, 3000);
-  await sleep(300);
-  const sizes = stub.requests.map((r) => r.items().length);
-  assert.ok(sizes.length >= 2 && sizes.length <= 4, `requests: ${JSON.stringify(sizes)}`);
-  for (const n of sizes) assert.ok(n <= MAX_BATCH_POINTS);
-  assert.ok(Math.max(...sizes) >= 50, `requests: ${JSON.stringify(sizes)}`);
   await ez.close();
+  const sizes = stub.requests.map((r) => r.items().length);
+  assert.ok(sizes.length >= 2 && sizes.length <= 8, `requests: ${JSON.stringify(sizes)}`);
+  for (const n of sizes) assert.ok(n > 0 && n <= MAX_BATCH_POINTS);
+  assert.equal(sizes.reduce((a, b) => a + b, 0), 200);
 }));
 
 // -- item 10: Retry-After dates are UTC and take the forms Python takes ---------------------
@@ -310,46 +336,46 @@ function patchHttp(t, { reused = false } = {}) {
   return reqs;
 }
 
-test("item 17: an error before the connect is a connect failure, whatever the code", async (t) => withStub(t, async (stub) => {
+test("item 17: an error before the connect is retried, whatever the code", async (t) => withStub(t, async (stub) => {
   const reqs = patchHttp(t);
   const ez = client(stub);
-  const posting = ez._batcher._post("{}", null);
+  const posting = ez._batcher._post({ body: "{}", n: 1, token: "00000000000000000000000000000000:1" }, null);
   await new Promise((r) => setImmediate(r));
   reqs[0].emit("error", Object.assign(new Error("no route"), { code: "EHOSTUNREACH" }));
   const out = await posting;
-  assert.equal(out.class, "connect_fail");
+  assert.equal(out.class, "retry");
   assert.match(out.detail, /could not connect/);
-  assert.equal(out.wait, 1000);
 }));
 
-test("item 17: a timeout before the connect is a connect failure too", async (t) => withStub(t, async (stub) => {
+test("item 17: a timeout before the connect is retried too", async (t) => withStub(t, async (stub) => {
   const reqs = patchHttp(t);
   const ez = client(stub);
-  const out = await ez._batcher._post("{}", 20); // the deadline ends the attempt
-  assert.equal(out.class, "connect_fail");
+  const out = await ez._batcher._post({ body: "{}", n: 1, token: "00000000000000000000000000000000:1" }, 20); // the deadline ends the attempt
+  assert.equal(out.class, "retry");
   assert.match(out.detail, /timeout/);
 }));
 
-test("item 17: an error after the connect is never sent again, whatever the code", async (t) => withStub(t, async (stub) => {
+test("item 17: an error after the connect is retried: the token and ikeys make it safe", async (t) => withStub(t, async (stub) => {
   const reqs = patchHttp(t);
   const ez = client(stub);
-  const posting = ez._batcher._post("{}", null);
+  const posting = ez._batcher._post({ body: "{}", n: 1, token: "00000000000000000000000000000000:1" }, null);
   await new Promise((r) => setImmediate(r));
   reqs[0].socketStub.emit("connect");
   reqs[0].emit("error", Object.assign(new Error("unreachable"), { code: "EHOSTUNREACH" }));
   const out = await posting;
-  assert.equal(out.class, "failed");
-  assert.match(out.detail, /not retried/);
+  assert.equal(out.class, "retry");
+  assert.match(out.detail, /after sending/);
 }));
 
 test("item 17: a reused socket counts as connected", async (t) => withStub(t, async (stub) => {
   const reqs = patchHttp(t, { reused: true });
   const ez = client(stub);
-  const posting = ez._batcher._post("{}", null);
+  const posting = ez._batcher._post({ body: "{}", n: 1, token: "00000000000000000000000000000000:1" }, null);
   await new Promise((r) => setImmediate(r));
   reqs[0].emit("error", Object.assign(new Error("reset"), { code: "ECONNRESET" }));
   const out = await posting;
-  assert.equal(out.class, "failed");
+  assert.equal(out.class, "retry");
+  assert.match(out.detail, /after sending/);
 }));
 
 // -- item 18: redact before cutting ---------------------------------------------------------
@@ -357,7 +383,7 @@ test("item 17: a reused socket counts as connected", async (t) => withStub(t, as
 test("item 18: a plain-text answer with the key across character 200 is redacted", async (t) => withStub(t, async (stub) => {
   const text = "x".repeat(190) + KEY + "y".repeat(50);
   stub.script.push({ status: 500, headers: {}, body: text });
-  const ez = new EzStat(KEY, { baseUrl: stub.url, timeoutMs: 2000 });
+  const ez = new EzStat(KEY, { batch: false, baseUrl: stub.url, timeoutMs: 2000 });
   await assert.rejects(ez.count("s"), (err) => {
     for (const form of keyForms(KEY)) {
       assert.ok(!err.message.includes(form), `the key is in the message as ${form}`);
@@ -369,7 +395,7 @@ test("item 18: a plain-text answer with the key across character 200 is redacted
 
 test("item 18: an object-valued msg is redacted too", async (t) => withStub(t, async (stub) => {
   stub.script.push({ status: 401, headers: {}, body: `{"status":"error","msg":{"deep":"bad key ${KEY}"}}` });
-  const ez = new EzStat(KEY, { baseUrl: stub.url, timeoutMs: 2000 });
+  const ez = new EzStat(KEY, { batch: false, baseUrl: stub.url, timeoutMs: 2000 });
   await assert.rejects(ez.count("s"), (err) => {
     const text = `${err.message}\n${JSON.stringify(err.msg)}\n${JSON.stringify(err.body)}`;
     for (const form of keyForms(KEY)) assert.ok(!text.includes(form), `the key is in the error as ${form}`);
@@ -460,19 +486,29 @@ test("items 11, 14, 22: the README says what the code does", () => {
   for (const sentence of [
     "npm install ezstat",
     "Batching needs Node.js 18 or later",
-    "it is not available in browsers or edge runtimes",
+    "In browsers and edge runtimes each point is sent at once",
+    "Pass `batch: false` (or `batching: false`) to send every point at once everywhere.",
+    "A batch is sent when it holds 1,000 points or 64 KiB of JSON, or when its oldest point is ten seconds old",
+    "A request never carries more than 1,000 points",
+    "The flush interval is 10 seconds by default. `flushIntervalMs` sets it per client, in milliseconds; a value above 30 seconds is clamped to 30 seconds",
+    "`fast: true` uses a 1 second flush interval, and an explicit `flushIntervalMs` wins over it.",
+    "Alert delay can be up to the flush interval; use fast mode for alert-critical keys.",
+    "Points still in the buffer when the process is killed or ends without a normal exit are not sent unless flush or close was called first.",
+    "A batch of 10 points or more is compressed with zstd (level 3)",
+    "Each batch is tried at most five times",
+    "Any other answer, 4xx included, is not retried.",
     "`process.exit()` and signals do not flush: call `close()` first.",
     "It is the origin only (no `/api/ez` path).",
     "With batching off, `stats()` counts `count()` and `value()` calls: `sent` when the write succeeded, `failed` otherwise; `batch()` is not counted.",
     "With batching on, it counts the points written by `count()` and `value()`",
-    "when the next point would pass 7 KB",
     "With batching on, `0` or less means no timeout for a batch request and a 5 second budget for `flush()` and `close()`.",
     "Single requests need a positive value: `0` aborts at once and a negative value throws.",
-    "Points with a timestamp or ikey are sent one by one, even with batching on.",
+    "Points with a timestamp or ikey of your own are sent one by one, even with batching on.",
   ]) {
     assert.ok(flat.includes(sentence), `README lacks: ${sentence}`);
   }
   assert.ok(!flat.includes("npm package coming soon"));
+  assert.ok(!/\$\d|paid plan|pricing|terms of/i.test(flat), "no pricing or terms wording");
   assert.ok(!flat.includes("the server stamps each point"), "a server claim is still in the README");
 });
 
@@ -499,9 +535,9 @@ test("items 15, 24: index.d.ts declares every named export and the batch error c
 
 // -- item 15: keepUnsent is gone -----------------------------------------------------------
 
-test("item 15: _deliver has no unused keepUnsent parameter", () => {
+test("item 15: _deliver takes the batch and the deadline", () => {
   const ez = new EzStat(KEY, { batch: true });
-  assert.equal(ez._batcher._deliver.length, 3);
+  assert.equal(ez._batcher._deliver.length, 2);
 });
 
 // -- item 25: the invisible characters are written as escapes -------------------------------
@@ -539,6 +575,7 @@ test("item 25: the trim set and the escape range are \\u escapes with the same v
 test("item 26: redactDeep keeps a __proto__ key as a key and redacts property names", async () => {
   const body = `{"__proto__":{"polluted":true},"${KEY}":"v","msg":"bad ${KEY}"}`;
   const ez = new EzStat(KEY, {
+    batch: false,
     fetch: async () => new Response(body, { status: 401 }),
   });
   await assert.rejects(ez.count("s"), (err) => {
@@ -554,10 +591,10 @@ test("item 26: redactDeep keeps a __proto__ key as a key and redacts property na
 test("item 26: a request closed any other way settles the send", async (t) => withStub(t, async (stub) => {
   const reqs = patchHttp(t);
   const ez = client(stub);
-  const posting = ez._batcher._post("{}", null);
+  const posting = ez._batcher._post({ body: "{}", n: 1, token: "00000000000000000000000000000000:1" }, null);
   await new Promise((r) => setImmediate(r));
   reqs[0].emit("close"); // neither an answer nor an error
   const out = await posting;
-  assert.equal(out.class, "failed");
+  assert.equal(out.class, "retry");
   assert.match(out.detail, /closed before an answer/);
 }));

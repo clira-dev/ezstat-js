@@ -1,17 +1,48 @@
-// EzStat client 0.2.2: zero dependencies, Node >= 18 (the per-point path also runs in Deno, Bun,
-// edge runtimes and browsers; opt-in batching uses the Node http/https keep-alive agent).
+// EzStat client 0.4.1: zero dependencies, Node >= 18 (the per-point path also runs in Deno, Bun,
+// edge runtimes and browsers; batching, on by default in Node, uses the Node http/https keep-alive
+// agent and Node's built-in zstd when it has one).
 // API reference: https://ezstat.dev/docs
 const STAT_RE = /^[A-Za-z0-9 ._-]{1,128}$/;
 
-export const VERSION = "0.2.2";
-export const MAX_BATCH_POINTS = 100;
-export const MAX_BATCH_BYTES = 7 * 1024;
-export const FLUSH_INTERVAL_MS = 1000;
+export const VERSION = "0.4.1";
+export const MAX_BATCH_POINTS = 1000;
+// The server takes 1000 points or 1,000,000 bytes per request; a batch stays far below both.
+export const MAX_BATCH_BYTES = 64 * 1024;
+export const FLUSH_INTERVAL_MS = 10000;
+/** The flush interval of fast mode (`fast: true`). */
+export const FAST_FLUSH_INTERVAL_MS = 1000;
+/** The longest flush interval a client may ask for: a longer one is clamped to this. */
+export const MAX_FLUSH_INTERVAL_MS = 30000;
+/**
+ * A timed flush waits the client's flush interval times a factor drawn from [1 - j, 1 + j],
+ * j = the `flushJitter` option (default 0.2: 8 s to 12 s on the default interval, 0.8 s to 1.2 s
+ * in fast mode), drawn again for every flush, so clients started together do not flush in
+ * lockstep. 0 turns it off; larger values are capped at 0.5. The drawn wait is not clamped to
+ * MAX_FLUSH_INTERVAL_MS: a 30 s interval may wait up to 36 s.
+ */
+export const FLUSH_JITTER = 0.2;
+export const MAX_FLUSH_JITTER = 0.5;
 export const MAX_BUFFER_POINTS = 10000;
-export const MAX_TRIES = 3;
+// Tries per batch, the first included. Retries back off exponentially with jitter.
+export const MAX_TRIES = 5;
+export const BACKOFF_BASE_MS = 500;
+export const BACKOFF_MAX_MS = 30000;
+/** Kept for compatibility: the first retry wait after a failed connect (now the backoff base x 2). */
 export const CONNECT_RETRY_WAIT_MS = 1000;
 export const MAX_RETRY_AFTER = 300;
-export const USER_AGENT = "ezstat-js/0.2.2";
+/** Batches above this many points that get a 429 with Retry-After lower the client's cap to it. */
+const REDUCED_BATCH_POINTS = 100;
+const MAX_ANSWER_SCAN = 64 * 1024; // only the first 64 KiB of an answer is read for "do not retry"
+/** A batch of this many points or more is sent zstd-compressed (level 3); smaller ones never are. */
+export const COMPRESS_MIN_POINTS = 10;
+export const ZSTD_LEVEL = 3;
+/** A compressed body larger than this goes uncompressed (the server's compressed-body cap). */
+export const MAX_COMPRESSED_BYTES = 256 * 1024;
+export const USER_AGENT = "ezstat-js/0.4.1";
+// What one point's ikey adds to its JSON at most: ,"ikey":"<16 + up to 11 + 1 + up to 3>".
+const IKEY_ITEM_BYTES = 41;
+// What the batch token adds to the body at most: ,"batch":"<32 hex>:<up to 16 digits>".
+const TOKEN_BYTES = 60;
 const KEEPALIVE_IDLE_MS = 30000;
 
 export class EzStatError extends Error {
@@ -316,6 +347,22 @@ function requestTimeoutMs(timeoutMs) {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
+/**
+ * The client's flush interval in ms. An explicit `flushIntervalMs` wins over `fast`: a positive
+ * number is honoured and clamped to MAX_FLUSH_INTERVAL_MS, zero, a negative value and anything
+ * that is not a number fall back to the default. Without an interval option, `fast: true` gives
+ * FAST_FLUSH_INTERVAL_MS and anything else the default.
+ */
+function resolveFlushIntervalMs(opts) {
+  const raw = opts.flushIntervalMs;
+  if (raw !== undefined && raw !== null) {
+    const n = typeof raw === "number" ? raw : (typeof raw === "string" ? Number(raw) : NaN);
+    if (Number.isNaN(n) || n <= 0) return FLUSH_INTERVAL_MS;
+    return Math.min(n, MAX_FLUSH_INTERVAL_MS);
+  }
+  return opts.fast ? FAST_FLUSH_INTERVAL_MS : FLUSH_INTERVAL_MS;
+}
+
 // Lazily loaded so that a browser bundle of the per-point path never asks for node:http.
 // No literal "node:" specifier: a bundler would resolve it at build time. Node's own
 // process.getBuiltinModule is used when present, else a dynamic import of a computed name.
@@ -337,7 +384,76 @@ async function loadHttp(protocol) {
   return httpModule;
 }
 
-// --- the opt-in batcher ---------------------------------------------------------------------
+let zlibModule;
+async function loadZlib() {
+  if (zlibModule === undefined) {
+    try {
+      const z = await builtinModule("node:zlib");
+      zlibModule = z && typeof z.zstdCompressSync === "function" ? z : null;
+    } catch {
+      zlibModule = null; // no zstd here: every batch goes uncompressed
+    }
+  }
+  return zlibModule;
+}
+
+function randomBytes(n) {
+  const out = new Uint8Array(n);
+  if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
+    globalThis.crypto.getRandomValues(out);
+    return out;
+  }
+  const get = globalThis.process && typeof globalThis.process.getBuiltinModule === "function"
+    ? globalThis.process.getBuiltinModule : null;
+  const c = get ? get.call(globalThis.process, "node:crypto") : null;
+  if (c && typeof c.randomFillSync === "function") return c.randomFillSync(out);
+  for (let i = 0; i < n; i += 1) out[i] = Math.floor(Math.random() * 256);
+  return out;
+}
+
+function base64url(bytes) {
+  return Buffer.from(bytes).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/** The wait before retry number `tries` (1 = the first retry): exponential, capped, with jitter. */
+export function backoffMs(tries, random = Math.random, baseMs = BACKOFF_BASE_MS) {
+  const cap = Math.min(BACKOFF_MAX_MS, baseMs * 2 ** Math.max(tries, 1));
+  return cap / 2 + random() * (cap / 2);
+}
+
+/**
+ * The `flushJitter` option as used: a finite number clamped to 0..MAX_FLUSH_JITTER; anything
+ * else (missing, not a number) is the default, FLUSH_JITTER.
+ */
+export function flushJitterOption(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return FLUSH_JITTER;
+  return Math.min(MAX_FLUSH_JITTER, Math.max(0, value));
+}
+
+/**
+ * The wait of one timed flush: `intervalMs` times a factor drawn uniformly from
+ * [1 - jitter, 1 + jitter] with `random` (a value in [0, 1), as Math.random gives). A jitter of
+ * 0 gives the interval itself. Size-triggered flushes never wait for this.
+ */
+export function flushWaitMs(intervalMs = FLUSH_INTERVAL_MS, jitter = FLUSH_JITTER, random = Math.random) {
+  const j = flushJitterOption(jitter);
+  if (j === 0) return intervalMs;
+  let r = Number(random());
+  if (!Number.isFinite(r)) r = 0.5;
+  r = Math.min(1, Math.max(0, r));
+  return intervalMs * (1 + j * (2 * r - 1));
+}
+
+/**
+ * The ikey of point `index` of a batch: the sender's 16-character prefix, the batch sequence in
+ * base 36, "-", the index. 1 to 32 characters of [A-Za-z0-9_-], as the server requires. The same
+ * batch always carries the same ikeys, so a retry after a partial store is deduplicated.
+ */
+export function batchIkey(prefix, seq, index) {
+  return `${prefix}${seq.toString(36)}-${index}`;
+}
+
+// --- the batcher (on by default) ------------------------------------------------------------
 
 const LIVE = new Set(); // WeakRef<Batcher>: batchers that may still have points at process end
 let exitHookInstalled = false;
@@ -364,7 +480,7 @@ function registerExitHook(batcher) {
   process.on("beforeExit", () => {
     // A batch the sender holds while it waits out a Retry-After or a connect wait counts too.
     const open = liveBatchers()
-      .filter((b) => !b._closed && (b._queue.length > 0 || b._busy));
+      .filter((b) => !b._closed && (b._pending() > 0 || b._busy));
     if (!open.length || exitFlushing) return undefined; // synchronous: lets the process exit
     exitFlushing = true;
     return (async () => {
@@ -399,12 +515,25 @@ class Batcher {
     this._seq = 0;
     this._notBefore = 0;
     this._timer = null;
+    // The wait of the next timed flush, drawn when first needed after the last batch was taken
+    // (so again for every flush); _random is the draw's source, replaceable in tests.
+    this._waitMs = null;
+    this._random = Math.random;
     this._busy = null; // {done, resolve}
     this._waiters = new Set();
     this._agents = new Map();
     this._lastUsed = 0;
     this._prefixCacheKey = null;
     this._prefixCache = "";
+    // One sender identity per client: the batch token is "<sender>:<seq>", and every point's ikey
+    // is derived from the token, so a retried batch is the same batch to the server.
+    const id = randomBytes(16);
+    this._sender = Buffer.from(id).toString("hex");
+    this._ikeyPrefix = base64url(id.subarray(0, 12)); // 16 characters
+    this._batchSeq = 0;
+    this._carry = null; // a batch that was taken but must go out again, unchanged
+    this._compress = client._compress; // turned off for good when the server refuses zstd
+    this._flushIntervalMs = client.flushIntervalMs; // the interval each timed wait is drawn around
     this._closePromise = null;
     this._reporting = false;
     this._liveRef = new WeakRef(this);
@@ -415,15 +544,21 @@ class Batcher {
     const key = String(this._client.apiKey);
     if (this._prefixCacheKey !== key) {
       this._prefixCacheKey = key;
-      this._prefixCache = `{"ezkey":${jsonString(key)},"data":[`;
-      this._prefixCacheBytes = Buffer.byteLength(this._prefixCache, "utf8");
+      this._prefixCache = `{"ezkey":${jsonString(key)}`;
+      this._prefixCacheBytes = Buffer.byteLength(this._prefixCache, "utf8") + TOKEN_BYTES + 9;
     }
     return this._prefixCache;
   }
 
+  /** The bytes the body holds besides its points, at most. */
   _prefixBytes() {
     this._prefix();
     return this._prefixCacheBytes;
+  }
+
+  /** Points not sent yet: the queue and a batch waiting to go out again. */
+  _pending() {
+    return this._queue.length + (this._carry ? this._carry.n : 0);
   }
 
   /** Queue one point. True when queued, false when refused (counted failed). */
@@ -437,15 +572,20 @@ class Batcher {
       return this._refuse(`${field} is not a finite number of magnitude 1e15 or less`);
     }
     if (this._closed) return this._refuse("client is closed");
-    const item = `{"stat":${jsonString(stat)},"${field}":${num}}`;
-    const bytes = Buffer.byteLength(item, "utf8"); // UTF-8 bytes, as the references count them
+    // The point carries the second it was recorded, so a retry stores the same (time, ikey) and
+    // the server's ikey dedupe drops the copy.
+    const t = Math.floor(Date.now() / 1000);
+    const item = `{"stat":${jsonString(stat)},"${field}":${num},"t":${t}`; // closed when taken
+    // UTF-8 bytes, as the references count them, with the ikey and the closing brace.
+    const bytes = Buffer.byteLength(item, "utf8") + IKEY_ITEM_BYTES + 1;
     if (this._prefixBytes() + bytes + 2 > MAX_BATCH_BYTES) {
       return this._refuse("point is too large for one request");
     }
-    if (this._queue.length >= MAX_BUFFER_POINTS) {
+    if (this._pending() >= MAX_BUFFER_POINTS && this._queue.length) {
       const old = this._queue.shift();
       this._qBytes -= old.bytes;
       this._counts.dropped += 1;
+      this._dropped(1);
     }
     this._seq += 1;
     this._queue.push({ at: monotonic(), seq: this._seq, data: item, bytes });
@@ -460,26 +600,52 @@ class Batcher {
     return false;
   }
 
+  _dropped(n) {
+    const cb = this._client.onDrop;
+    if (typeof cb !== "function") return;
+    try { cb(n, this._counts.dropped); } catch { /* a callback never breaks recording */ }
+  }
+
   _ready() {
+    if (this._carry) return true;
     const n = this._queue.length;
-    if (n >= MAX_BATCH_POINTS) return true;
+    if (n >= this._client._batchPointsCap) return true;
     return this._prefixBytes() + this._qBytes + Math.max(n - 1, 0) + 2 > MAX_BATCH_BYTES;
   }
 
-  /** A batch should go out now: full, past the byte limit, or its oldest point is 1 s old. */
+  /** The wait of the next timed flush: the client's interval times the drawn factor, drawn once
+   * per flush and the same until a batch is taken. */
+  _flushWait() {
+    if (this._waitMs === null) {
+      this._waitMs = flushWaitMs(this._flushIntervalMs, this._client.flushJitter, this._random);
+    }
+    return this._waitMs;
+  }
+
+  /** A batch should go out now: full, past the byte limit, or its oldest point has waited the drawn wait. */
   _due() {
+    if (this._carry) return true;
     if (!this._queue.length) return false;
-    return this._ready() || monotonic() - this._queue[0].at >= FLUSH_INTERVAL_MS;
+    return this._ready() || monotonic() - this._queue[0].at >= this._flushWait();
   }
 
   _takeBatch(upTo = Infinity) {
+    if (this._carry) {
+      // A batch that already went out (or was put back) goes again byte for byte: same token,
+      // same ikeys, so the server can tell it is the same batch.
+      const carried = this._carry;
+      this._carry = null;
+      return carried;
+    }
     if (!this._queue.length) return null;
-    const prefix = this._prefix();
+    const seq = this._batchSeq + 1;
+    const token = `${this._sender}:${seq}`;
+    const prefix = `${this._prefix()},"batch":"${token}","data":[`;
     const parts = [prefix];
     let size = this._prefixBytes() + 2;
     let n = 0;
     const items = [];
-    while (this._queue.length && n < MAX_BATCH_POINTS) {
+    while (this._queue.length && n < this._client._batchPointsCap) {
       const it = this._queue[0];
       if (it.seq > upTo) break;
       const extra = it.bytes + (n ? 1 : 0);
@@ -488,27 +654,43 @@ class Batcher {
       this._qBytes -= it.bytes;
       items.push(it);
       if (n) parts.push(",");
-      parts.push(it.data);
+      parts.push(`${it.data},"ikey":"${batchIkey(this._ikeyPrefix, seq, n)}"}`);
       size += extra;
       n += 1;
     }
     if (n === 0) return null; // a batch with no points is never sent
+    this._batchSeq = seq;
+    this._waitMs = null; // the next timed flush draws its own wait
     parts.push("]}");
-    return { body: parts.join(""), n, items };
+    return { body: parts.join(""), n, items, token, tries: 0, zbody: undefined };
   }
 
-  _restore(items) {
-    for (let i = items.length - 1; i >= 0; i -= 1) {
-      this._queue.unshift(items[i]);
-      this._qBytes += items[i].bytes;
+  /** The points of a batch the server refused as too heavy go back to the front, unchanged. */
+  _requeue(batch) {
+    this._queue.unshift(...batch.items);
+    for (const it of batch.items) this._qBytes += it.bytes;
+    // The buffer bound still holds: the oldest points are dropped and counted as ever.
+    let dropped = 0;
+    while (this._queue.length > MAX_BUFFER_POINTS) {
+      this._qBytes -= this._queue.shift().bytes;
+      dropped += 1;
     }
+    if (dropped) {
+      this._counts.dropped += dropped;
+      this._dropped(dropped);
+    }
+  }
+
+  /** A batch that did not go out (or must go again) is kept whole and sent first. */
+  _restore(batch) {
+    this._carry = batch;
   }
 
   _schedule() {
     if (this._closed || this._closing) return;
     if (this._timer) {
-      // A full batch must not wait for the 1 s timer.
-      if (this._queue.length && this._ready()) {
+      // A full batch must not wait for the flush timer.
+      if (this._pending() && this._ready()) {
         clearTimeout(this._timer);
         this._timer = null;
         this._backgroundSend().catch(() => {});
@@ -517,7 +699,8 @@ class Batcher {
     }
     let wait = 0;
     if (this._queue.length && !this._ready()) {
-      wait = Math.max(0, this._queue[0].at + FLUSH_INTERVAL_MS - monotonic());
+      // The time the oldest point still has to wait: its interval times the drawn factor.
+      wait = Math.max(0, this._queue[0].at + this._flushWait() - monotonic());
     }
     const t = setTimeout(() => {
       this._timer = null;
@@ -536,12 +719,12 @@ class Batcher {
         if (this._closed || this._closing || !this._due()) return;
         const batch = this._takeBatch();
         if (!batch) return;
-        await this._deliver(batch.body, batch.n, null);
+        await this._deliver(batch, null);
       });
     } catch {
       // Counted inside; a background sender never throws into the app.
     }
-    if (this._queue.length && !this._closed) this._schedule();
+    if (this._pending() && !this._closed) this._schedule();
   }
 
   /** Sends every point queued so far, for at most `timeoutMs` ms. */
@@ -553,9 +736,9 @@ class Batcher {
       while (!this._closed && !this._closing) {
         const batch = this._takeBatch(upTo);
         if (!batch) return;
-        const result = await this._deliver(batch.body, batch.n, deadline);
+        const result = await this._deliver(batch, deadline);
         if (!result.started) {
-          this._restore(batch.items); // the budget ran out before anything was sent
+          this._restore(batch); // the budget ran out: the batch goes again, unchanged
           return;
         }
       }
@@ -586,9 +769,10 @@ class Batcher {
       if (left > 0) await Promise.race([this._busy.done, this._sleep(left, true)]);
       if (this._busy) {
         // Still sending when the budget ended: what is queued behind it will not go out.
-        const queued = this._queue.length;
+        const queued = this._pending();
         this._queue = [];
         this._qBytes = 0;
+        this._carry = null;
         if (queued > 0) this._fail(queued, "the client was closed before they could go");
         this._abortActive();
         await Promise.race([this._busy.done, this._sleep(100, true)]);
@@ -602,8 +786,8 @@ class Batcher {
         while (true) {
           const batch = this._takeBatch();
           if (!batch) return;
-          const result = await this._deliver(batch.body, batch.n, this._deadline);
-          if (!result.started) this._restore(batch.items); // nothing was sent: back to the front
+          const result = await this._deliver(batch, this._deadline);
+          if (!result.started) this._restore(batch); // not sent: kept whole
           if (!result.started || monotonic() >= this._deadline) return;
         }
       });
@@ -611,10 +795,11 @@ class Batcher {
       // Never reject out of close().
     }
     // What is still queued cannot go out now: count it instead of losing it silently.
-    const left = this._queue.length;
+    const left = this._pending();
     if (left > 0) {
       this._queue = [];
       this._qBytes = 0;
+      this._carry = null;
       this._fail(left, "the client was closed before they could go");
     }
     this._dropConnections();
@@ -661,29 +846,66 @@ class Batcher {
       this._busy = null;
       resolve();
       this._wakeAll();
-      if (!this._closed && this._queue.length) this._schedule();
+      if (!this._closed && this._pending()) this._schedule();
     }
   }
 
-  async _deliver(body, n, deadline) {
-    let tries = 0;
+  /**
+   * Sends one batch, retrying 502, 504, timeouts and network errors, and 429 and 503 (with Retry-After or without), with exponential
+   * backoff and jitter (a Retry-After is honoured), at most MAX_TRIES tries in all. Every try
+   * sends the same body: the same batch token and the same per-point ikeys, so a batch that was
+   * partly stored before an error is not stored twice. Other answers are not retried. After the last try a bare 429/503 puts its points back
+   * into the buffer instead of failing them.
+   */
+  async _deliver(batch, deadline) {
+    const n = batch.n;
+    let tries = batch.tries || 0;
     while (true) {
       const maySend = await this._waitUntil(this._notBefore, deadline);
       if (!maySend) {
-        if (deadline !== null && !this._closing) return { started: false }; // nothing was sent
+        if (deadline !== null && !this._closing) {
+          batch.tries = tries; // put back whole; its tries so far still count
+          return { started: false };
+        }
         this._fail(n, "the client was closed while it waited");
         return { started: true };
       }
       tries += 1;
-      const out = await this._post(body, this._attemptTimeout(deadline));
+      const out = await this._post(batch, this._attemptTimeout(deadline));
       if (out.class === "accepted") {
         this._counts.sent += n;
         return { started: true };
       }
-      let detail = out.detail;
-      if (out.class === "retry_after" || out.class === "connect_fail") {
+      if (out.class === "encoding") {
+        // The server does not take zstd bodies: send this batch and every later one plain. The
+        // same JSON bytes go, so the token and the ikeys are unchanged. Not counted as a try.
+        this._compress = false;
+        tries -= 1;
+        continue;
+      }
+      if (out.class === "retry" && out.status === 429 && !out.bare && n > REDUCED_BATCH_POINTS) {
+        // Nothing was stored: the batch is heavier than the server will take. Cap this client at
+        // 100 points for good and put the points back, in order, to leave as smaller batches.
+        this._client._batchPointsCap = REDUCED_BATCH_POINTS;
         this._notBefore = monotonic() + out.wait + Math.random() * 1000;
-        if (tries < MAX_TRIES) continue;
+        this._requeue(batch);
+        return { started: true };
+      }
+      let detail = out.detail;
+      if (out.class === "retry") {
+        const wait = out.wait !== undefined && out.wait !== null
+          ? out.wait + Math.random() * 1000
+          : backoffMs(tries, Math.random, this._client.backoffBaseMs);
+        this._notBefore = monotonic() + wait;
+        if (tries < this._client.maxTries) continue;
+        if (out.bare) {
+          // Still a bare 429/503 after the last try: nothing was stored and nothing is lost. The
+          // points go back to the front with their `t`, the batch cap stays, and the client waits
+          // the backoff step set above (15-30 s) before it sends again. Only an overflow of the
+          // buffer drops (the oldest points, counted as dropped).
+          this._requeue(batch);
+          return { started: true };
+        }
         detail = `${detail} (${tries} tries)`;
       }
       this._fail(n, detail);
@@ -748,7 +970,29 @@ class Batcher {
   }
 
   /** Sends one batch and sorts the answer into an outcome class. Never rejects. */
-  async _post(body, timeout) {
+  async _post(batch, timeout) {
+    let body = batch.body;
+    let compressed = false;
+    if (this._compress && batch.n >= COMPRESS_MIN_POINTS) {
+      if (batch.zbody === undefined) {
+        batch.zbody = null;
+        const z = await loadZlib();
+        if (z) {
+          try {
+            const out = z.zstdCompressSync(Buffer.from(batch.body, "utf8"), {
+              params: { [z.constants.ZSTD_c_compressionLevel]: ZSTD_LEVEL },
+            });
+            if (out.length <= MAX_COMPRESSED_BYTES) batch.zbody = out;
+          } catch {
+            batch.zbody = null; // goes plain
+          }
+        }
+      }
+      if (batch.zbody) {
+        body = batch.zbody;
+        compressed = true;
+      }
+    }
     let url;
     try {
       url = new URL(this._batchUrl());
@@ -791,6 +1035,8 @@ class Batcher {
           "Accept": "application/json",
           "X-EzStat-Strict": "1",
           "User-Agent": USER_AGENT,
+          "X-Ez-Batch-Id": batch.token,
+          ...(compressed ? { "Content-Encoding": "zstd" } : {}),
         },
       }, (res) => {
         const chunks = [];
@@ -798,8 +1044,8 @@ class Batcher {
         res.on("error", () => finish({ class: "failed", detail: "the answer could not be read" }));
         res.on("end", () => {
           this._lastUsed = monotonic();
-          finish(this._sort(res.statusCode, Buffer.concat(chunks).toString("utf8"),
-            res.headers["retry-after"]));
+          finish(this._sort(res.statusCode, Buffer.concat(chunks).subarray(0, MAX_ANSWER_SCAN).toString("utf8"),
+            res.headers["retry-after"], compressed));
         });
       });
       this._active = req; // close() ends it at its deadline
@@ -827,38 +1073,45 @@ class Batcher {
           // Nothing was sent, whatever the code says: a connect failure, a timeout during the
           // connect and a TLS handshake failure included, is tried again.
           return finish({
-            class: "connect_fail",
+            class: "retry",
             detail: `could not connect (${timedOut ? "timeout" : err.code || err.message})`,
-            wait: CONNECT_RETRY_WAIT_MS,
           });
         }
-        if (timedOut) {
-          return finish({ class: "failed", detail: "timed out after sending; not retried, it may already be stored" });
-        }
-        return finish({
-          class: "failed",
-          detail: "connection lost after sending; not retried, it may already be stored",
-        });
+        // Sent, then no answer: tried again. The same token and ikeys go, so the server drops
+        // whatever part of the batch it already stored.
+        if (timedOut) return finish({ class: "retry", detail: "timed out after sending" });
+        return finish({ class: "retry", detail: "connection lost after sending" });
       });
       req.on("close", () => {
         // A request closed any other way must not hold the send lock for ever.
-        finish({
-          class: "failed",
-          detail: "the connection closed before an answer; not retried, it may already be stored",
-        });
+        finish({ class: "retry", detail: "the connection closed before an answer" });
       });
       req.end(body);
     });
   }
 
-  _sort(status, text, retryAfterHeader) {
+  _sort(status, text, retryAfterHeader, compressed = false) {
     if (status >= 200 && status < 300) {
       if (isErrorAnswer(text)) return { class: "failed", detail: `HTTP ${status} with an error answer` };
       return { class: "accepted", detail: "" };
     }
+    // 415: the server knows no zstd. 400 to a compressed body: a server with decoding off read
+    // the zstd bytes as JSON. Either way the batch goes again uncompressed.
+    if (compressed && (status === 415 || status === 400)) return { class: "encoding", detail: `HTTP ${status}` };
+    // A body that says "do not retry" is final, whatever the status and any Retry-After.
+    if (/do not retry/i.test(text.slice(0, MAX_ANSWER_SCAN))) {
+      return { class: "failed", detail: `HTTP ${status} (the answer says do not retry)` };
+    }
     if (status === 429 || status === 503) {
+      // With Retry-After the server says when to come back; without, the backoff decides.
       const seconds = parseRetryAfter(retryAfterHeader);
-      if (seconds !== null) return { class: "retry_after", detail: `HTTP ${status}`, wait: seconds * 1000 };
+      // Without a usable Retry-After it is retried with the 502/504 backoff (`bare`), and after
+      // the last try its points go back into the buffer instead of being lost.
+      if (seconds === null) return { class: "retry", detail: `HTTP ${status} without Retry-After`, status, wait: null, bare: true };
+      return { class: "retry", detail: `HTTP ${status}`, status, wait: seconds * 1000 };
+    }
+    if (status === 502 || status === 504) {
+      return { class: "retry", detail: `HTTP ${status}`, status, wait: null };
     }
     return { class: "failed", detail: `HTTP ${status}` };
   }
@@ -890,11 +1143,21 @@ export class EzStat {
   /**
    * @param {string} apiKey
    * @param {{baseUrl?: string, timeoutMs?: number, fetch?: typeof fetch, strict?: boolean,
-   *          batch?: boolean, onError?: (err: Error) => void}} [opts]
+   *          batch?: boolean, flushIntervalMs?: number, fast?: boolean, flushJitter?: number,
+   *          onError?: (err: Error) => void}} [opts]
    *   `strict: true` sends `X-EzStat-Strict: 1`, so a rejected write is a real HTTP
    *   error (429 when the datapoint quota is exceeded) instead of HTTP 200.
    *   Either way, a 200 body with `status: "error"` is treated as a failure.
-   *   `batch: true` keeps points in memory and sends them together (see the README).
+   *   Batching is on by default in Node: points are kept in memory and sent together (see the
+   *   README). `batch: false` (or `batching: false`) sends every point at once.
+   *   `flushIntervalMs` is how long a point may wait before its batch goes out (default 10000,
+   *   clamped to 30000; zero, negative and non-numeric values use the default). `fast: true` uses
+   *   1000 instead; an explicit `flushIntervalMs` wins over it.
+   *   `onDrop(n, total)` is called when the buffer is full and its oldest points are dropped.
+   *   `compress: false` never compresses batches.
+   *   `flushJitter` (default 0.2) spreads timed flushes: each waits the flush interval in use
+   *   times a factor drawn from [1 - flushJitter, 1 + flushJitter], again for every flush; 0 turns
+   *   it off, at most 0.5. The drawn wait is not clamped to 30000.
    *   `keepalive: false` asks the server to close the connection after each request (sent as
    *   `Connection: close`); by default `fetch` keeps the connection open and reuses it.
    */
@@ -907,10 +1170,21 @@ export class EzStat {
     this.keepAlive = opts.keepalive !== false;
     this._fetch = opts.fetch ?? globalThis.fetch;
     this.onError = typeof opts.onError === "function" ? opts.onError : null;
+    this.onDrop = typeof opts.onDrop === "function" ? opts.onDrop : null;
+    // How long the oldest waiting point may wait before its batch is sent.
+    this.flushIntervalMs = resolveFlushIntervalMs(opts);
+    // Tries per batch (the first included) and the backoff base; the defaults suit most uses.
+    this.maxTries = Number.isInteger(opts.maxTries) && opts.maxTries >= 1 ? Math.min(opts.maxTries, 20) : MAX_TRIES;
+    this.backoffBaseMs = Number.isFinite(opts.backoffBaseMs) && opts.backoffBaseMs >= 0 ? opts.backoffBaseMs : BACKOFF_BASE_MS;
+    // Each timed flush waits the interval in use times U(1 - j, 1 + j): default 0.2, 0 off, at most 0.5.
+    this.flushJitter = flushJitterOption(opts.flushJitter);
+    this._compress = opts.compress !== false;
     this._counts = { sent: 0, failed: 0, dropped: 0 };
-    // Batching needs Node's http/https and its exit hook: without them (a browser, an edge
-    // runtime) batching is off and points go one by one, as in 0.1.0.
-    this._batcher = opts.batch && hasExitHooks() ? new Batcher(this) : null;
+    this._batchPointsCap = MAX_BATCH_POINTS; // lowered to 100 for good by a 429 on a bigger batch
+    // Batching is on unless `batch: false` or `batching: false`. It needs Node's http/https and
+    // its exit hook: without them (a browser, an edge runtime) points go one by one.
+    const batching = opts.batch !== undefined ? opts.batch : opts.batching;
+    this._batcher = batching !== false && hasExitHooks() ? new Batcher(this) : null;
   }
 
   /** Add to a counter stat (created on first write). With batching on, resolves true when queued. */
@@ -958,6 +1232,16 @@ export class EzStat {
   /** How many points were sent, failed and dropped so far. */
   stats() {
     return { sent: this._counts.sent, failed: this._counts.failed, dropped: this._counts.dropped };
+  }
+
+  /** The most points one batch holds now: 1000, or 100 after the server refused a bigger batch. */
+  get batchPointsCap() {
+    return this._batchPointsCap;
+  }
+
+  /** Points dropped because the buffer was full (the oldest go first). */
+  get dropped() {
+    return this._counts.dropped;
   }
 
   _tally(ok) {

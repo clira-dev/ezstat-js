@@ -36,7 +36,7 @@ async function counting(extra = {}) {
 test("30 sends over one TCP connection", async () => {
   const s = await counting();
   try {
-    const ez = new EzStat(KEY, { baseUrl: s.url });
+    const ez = new EzStat(KEY, { batch: false, baseUrl: s.url });
     for (let i = 0; i < 30; i++) await ez.count("signups");
     assert.equal(s.conns, 1);
     assert.equal(s.reqs.length, 30);
@@ -47,7 +47,7 @@ test("30 sends over one TCP connection", async () => {
 test("a burst of parallel sends shares a pool that does not grow", async () => {
   const s = await counting();
   try {
-    const ez = new EzStat(KEY, { baseUrl: s.url });
+    const ez = new EzStat(KEY, { batch: false, baseUrl: s.url });
     await Promise.all(Array.from({ length: 10 }, () => ez.count("p")));
     const first = s.conns;
     assert.ok(first >= 1 && first <= 10);
@@ -59,11 +59,11 @@ test("a burst of parallel sends shares a pool that does not grow", async () => {
 test("keepalive: false asks the server to close after every request", async () => {
   const s = await counting();
   try {
-    const ez = new EzStat(KEY, { baseUrl: s.url, keepalive: false });
+    const ez = new EzStat(KEY, { batch: false, baseUrl: s.url, keepalive: false });
     for (let i = 0; i < 4; i++) await ez.count("signups");
     assert.equal(s.conns, 4);
     assert.ok(s.headers.every((h) => h.connection === "close"));
-    const on = new EzStat(KEY, { baseUrl: s.url });
+    const on = new EzStat(KEY, { batch: false, baseUrl: s.url });
     await on.count("x");
     assert.notEqual(s.headers.at(-1).connection, "close");
   } finally { s.close(); }
@@ -75,8 +75,8 @@ test("a custom fetch gets the Connection header only when keepalive is off", asy
     seen.push(init.headers);
     return new Response('{"status":"ok"}', { status: 200 });
   };
-  await new EzStat(KEY, { fetch: fetchStub }).count("a");
-  await new EzStat(KEY, { fetch: fetchStub, keepalive: false }).count("a");
+  await new EzStat(KEY, { batch: false, fetch: fetchStub }).count("a");
+  await new EzStat(KEY, { batch: false, fetch: fetchStub, keepalive: false }).count("a");
   assert.equal(seen[0].Connection, undefined);
   assert.equal(seen[1].Connection, "close");
 });
@@ -84,7 +84,7 @@ test("a custom fetch gets the Connection header only when keepalive is off", asy
 test("a send after the server closed the connection reconnects, each point stored once", async () => {
   const s = await counting();
   try {
-    const ez = new EzStat(KEY, { baseUrl: s.url });
+    const ez = new EzStat(KEY, { batch: false, baseUrl: s.url });
     await ez.count("bye");
     await sleep(100);
     await ez.count("after");
@@ -96,7 +96,7 @@ test("a send after the server closed the connection reconnects, each point store
 test("a connection that dies after the request was read is not retried: no duplicate", async () => {
   const s = await counting();
   try {
-    const ez = new EzStat(KEY, { baseUrl: s.url });
+    const ez = new EzStat(KEY, { batch: false, baseUrl: s.url });
     await ez.count("warm");
     await assert.rejects(ez.count("dies"), (e) => e instanceof Error);
     assert.equal(s.reqs.filter((x) => x === "dies").length, 1, "the server saw the point once");
@@ -109,7 +109,7 @@ test("a connection that dies after the request was read is not retried: no dupli
 test("the timeout still applies on a kept connection", async () => {
   const s = await counting();
   try {
-    const ez = new EzStat(KEY, { baseUrl: s.url, timeoutMs: 300 });
+    const ez = new EzStat(KEY, { batch: false, baseUrl: s.url, timeoutMs: 300 });
     await ez.count("fast");
     const t = Date.now();
     await assert.rejects(ez.count("hang"));
@@ -124,7 +124,7 @@ test("redirects are still refused and never followed, on a kept connection", asy
     answer: (stat, req, res) => { res.statusCode = 307; res.setHeader("location", `${target.url}/ez`); res.end(); },
   });
   try {
-    const ez = new EzStat(KEY, { baseUrl: source.url });
+    const ez = new EzStat(KEY, { batch: false, baseUrl: source.url });
     for (let i = 0; i < 3; i++) {
       await assert.rejects(ez.count("a"), (e) => e instanceof EzStatError && /redirect was refused/.test(e.message));
     }
@@ -139,7 +139,7 @@ test("one rule for an error answer to a write, and only the first 64 KiB are rea
     answer: (stat, req, res) => { res.setHeader("content-type", "application/json"); res.end(bodies.get(stat)); },
   });
   try {
-    const ez = new EzStat(KEY, { baseUrl: s.url });
+    const ez = new EzStat(KEY, { batch: false, baseUrl: s.url });
     const refused = ['{"status":"error"}', '{"error":"x"}', '{"error":"0"}', '{"error":true}'];
     const fine = ['{"status":"ok"}', '{"error":0}', '{"error":[]}', "{}", '{"error":false}', '{"error":""}',
       '{"error":null}', '{"Status":"error"}', '{"Error":"x"}', "[]", "null", "ok", '{"status":"error"'];
@@ -163,7 +163,7 @@ test("the key is not in an error message, whatever the offset of the cut", async
       },
     });
     try {
-      const ez = new EzStat(KEY, { baseUrl: s.url });
+      const ez = new EzStat(KEY, { batch: false, baseUrl: s.url });
       await assert.rejects(ez.count("a"), (e) => {
         for (let n = 4; n <= KEY.length; n++) {
           for (let i = 0; i + n <= KEY.length; i++) assert.ok(!e.message.includes(KEY.slice(i, i + n)), `pad ${pad}`);

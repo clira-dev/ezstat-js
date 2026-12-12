@@ -101,7 +101,7 @@ for (const code of [301, 302, 303, 307, 308]) {
   test(`count(): a ${code} from /ez to another local port is refused and nothing reaches the target`, async () => {
     const pair = await redirectPair(code);
     try {
-      const ez = new EzStat(KEY, { baseUrl: pair.baseUrl });
+      const ez = new EzStat(KEY, { batch: false, baseUrl: pair.baseUrl });
       await assert.rejects(ez.count("signups", 1), refused(code));
       assert.equal(pair.source.hits.length, 1);
       assert.equal(pair.source.hits[0].method, "POST");
@@ -117,7 +117,7 @@ for (const code of [301, 302, 303, 307, 308]) {
   test(`listStats(): a ${code} on /api/v1 to the same origin is refused and the Bearer header is not re-sent`, async () => {
     const pair = await redirectPair(code, { sameOrigin: true });
     try {
-      const ez = new EzStat(KEY, { baseUrl: pair.baseUrl });
+      const ez = new EzStat(KEY, { batch: false, baseUrl: pair.baseUrl });
       await assert.rejects(ez.listStats(), refused(code));
       assert.equal(pair.source.hits.length, 1);
       assert.equal(pair.source.hits[0].url, "/api/v1/stats");
@@ -132,7 +132,7 @@ for (const code of [301, 302, 303, 307, 308]) {
 test("batch() through fetch: a 307 from /ez is refused and nothing reaches the target", async () => {
   const pair = await redirectPair(307);
   try {
-    const ez = new EzStat(KEY, { baseUrl: pair.baseUrl });
+    const ez = new EzStat(KEY, { batch: false, baseUrl: pair.baseUrl });
     await assert.rejects(ez.batch([{ stat: "a", count: 1 }]), refused(307));
     assert.equal(pair.target.hits.length, 0);
   } finally {
@@ -146,7 +146,7 @@ test("a custom fetch receives redirect: \"manual\"", async () => {
     seen.push(init.redirect);
     return new Response('{"status":"ok"}', { status: 200 });
   };
-  const ez = new EzStat(KEY, { fetch: custom });
+  const ez = new EzStat(KEY, { batch: false, fetch: custom });
   await ez.count("signups");
   await ez.listStats();
   assert.deepEqual(seen, ["manual", "manual"]);
@@ -158,7 +158,7 @@ test("a custom fetch that ignores the option but reports res.redirected is refus
     Object.defineProperty(res, "redirected", { value: true });
     return res;
   };
-  const ez = new EzStat(KEY, { fetch: custom });
+  const ez = new EzStat(KEY, { batch: false, fetch: custom });
   await assert.rejects(ez.count("signups"), (e) => e instanceof EzStatError && /the redirect was refused/.test(e.message));
 });
 
@@ -172,7 +172,7 @@ test("a custom fetch that answers an opaque redirect (status 0) is refused", asy
     body: null,
     text: async () => "",
   });
-  const ez = new EzStat(KEY, { fetch: custom });
+  const ez = new EzStat(KEY, { batch: false, fetch: custom });
   await assert.rejects(ez.count("signups"), (e) => e instanceof EzStatError
     && e.message === "EzStat: the redirect was refused" && e.status === undefined);
 });
@@ -181,17 +181,17 @@ test("a fetch that throws on a redirect (redirect: \"error\") becomes the refuse
   const custom = async () => {
     throw new TypeError("fetch failed", { cause: new Error("unexpected redirect") });
   };
-  const ez = new EzStat(KEY, { fetch: custom });
+  const ez = new EzStat(KEY, { batch: false, fetch: custom });
   await assert.rejects(ez.count("signups"), (e) => e instanceof EzStatError && e.message === "EzStat: the redirect was refused");
 });
 
 test("other fetch failures are passed through unchanged", async () => {
   const boom = new TypeError("fetch failed", { cause: new Error("ECONNREFUSED") });
-  const ez = new EzStat(KEY, { fetch: async () => { throw boom; } });
+  const ez = new EzStat(KEY, { batch: false, fetch: async () => { throw boom; } });
   await assert.rejects(ez.count("signups"), (e) => e === boom);
 });
 
-test("the version is 0.2.2", () => {
-  assert.equal(VERSION, "0.2.2");
-  assert.equal(USER_AGENT, "ezstat-js/0.2.2");
+test("the version is 0.4.1", () => {
+  assert.equal(VERSION, "0.4.1");
+  assert.equal(USER_AGENT, "ezstat-js/0.4.1");
 });
