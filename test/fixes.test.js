@@ -87,7 +87,7 @@ test("item 3: a put-back batch is kept whole and goes out first, byte for byte",
   await ez.close();
 }));
 
-// -- item 4: close() does not lose a batch that never started --------------------------------
+// -- item 4: close() keeps a batch that never started --------------------------------
 
 test("item 4: close() keeps a batch that did not start and counts it", async (t) => withStub(t, async (stub) => {
   const lines = [];
@@ -101,7 +101,7 @@ test("item 4: close() keeps a batch that did not start and counts it", async (t)
   await ez.close();
   assert.equal(restored.length, 1, "the batch is kept");
   assert.deepEqual(restored[0].items.map((i) => i.data.startsWith('{"stat":"kept","count":1,"t":')), [true]);
-  assert.deepEqual(ez.stats(), { sent: 0, failed: 1, dropped: 0 }); // and is not lost silently
+  assert.deepEqual(ez.stats(), { sent: 0, failed: 1, dropped: 0 }); // and is counted, not silent
   assert.ok(lines.some((l) => l.includes("1 point")), JSON.stringify(lines));
   assert.equal(stub.requests.length, 0);
 }));
@@ -303,7 +303,7 @@ test("item 16: with a long Retry-After the held batch is counted failed and one 
   const script = `
 import { EzStat } from ${JSON.stringify(indexHref)};
 const ez = new EzStat(${JSON.stringify(KEY)}, { baseUrl: ${JSON.stringify(stub.url)}, batch: true, timeoutMs: 5000 });
-ez.count("exit_lost");
+ez.count("exit_pending");
 `;
   const started = performance.now();
   const out = await child(script);

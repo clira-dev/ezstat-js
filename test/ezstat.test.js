@@ -320,7 +320,7 @@ test("the request shape matches the references", async (t) => withStub(t, async 
   assert.equal(req.headers["content-type"], "application/json");
   assert.equal(req.headers["accept"], "application/json");
   assert.equal(req.headers["x-ezstat-strict"], "1");
-  assert.equal(req.headers["user-agent"], "ezstat-js/0.4.1");
+  assert.equal(req.headers["user-agent"], "ezstat-js/0.4.2");
   assert.equal(req.headers.connection, "keep-alive");
   const body = JSON.parse(req.body);
   assert.deepEqual(Object.keys(body), ["ezkey", "batch", "data"]);
@@ -431,9 +431,9 @@ test("the stat name rule matches the server rule", () => {
   for (const [name, ok] of cases) assert.equal(validStatName(name), ok, JSON.stringify(name));
 });
 
-test("the batch endpoint is the references' and the version is 0.4.1", () => {
-  assert.equal(VERSION, "0.4.1");
-  assert.equal(USER_AGENT, "ezstat-js/0.4.1");
+test("the batch endpoint is the references' and the version is 0.4.2", () => {
+  assert.equal(VERSION, "0.4.2");
+  assert.equal(USER_AGENT, "ezstat-js/0.4.2");
   assert.equal(MAX_BATCH_POINTS, 1000);
   assert.equal(MAX_BATCH_BYTES, 65536);
   assert.equal(MAX_TRIES, 5);

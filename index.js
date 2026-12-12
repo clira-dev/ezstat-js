@@ -1,10 +1,10 @@
-// EzStat client 0.4.1: zero dependencies, Node >= 18 (the per-point path also runs in Deno, Bun,
+// EzStat client 0.4.2: zero dependencies, Node >= 18 (the per-point path also runs in Deno, Bun,
 // edge runtimes and browsers; batching, on by default in Node, uses the Node http/https keep-alive
 // agent and Node's built-in zstd when it has one).
 // API reference: https://ezstat.dev/docs
 const STAT_RE = /^[A-Za-z0-9 ._-]{1,128}$/;
 
-export const VERSION = "0.4.1";
+export const VERSION = "0.4.2";
 export const MAX_BATCH_POINTS = 1000;
 // The server takes 1000 points or 1,000,000 bytes per request; a batch stays far below both.
 export const MAX_BATCH_BYTES = 64 * 1024;
@@ -38,7 +38,7 @@ export const COMPRESS_MIN_POINTS = 10;
 export const ZSTD_LEVEL = 3;
 /** A compressed body larger than this goes uncompressed (the server's compressed-body cap). */
 export const MAX_COMPRESSED_BYTES = 256 * 1024;
-export const USER_AGENT = "ezstat-js/0.4.1";
+export const USER_AGENT = "ezstat-js/0.4.2";
 // What one point's ikey adds to its JSON at most: ,"ikey":"<16 + up to 11 + 1 + up to 3>".
 const IKEY_ITEM_BYTES = 41;
 // What the batch token adds to the body at most: ,"batch":"<32 hex>:<up to 16 digits>".
@@ -495,7 +495,7 @@ function registerExitHook(batcher) {
           }
         }
       } catch {
-        // Never turn a lost point into a crash at exit.
+        // Never turn an unsent point into a crash at exit.
       } finally {
         exitFlushing = false;
       }
@@ -899,7 +899,7 @@ class Batcher {
         this._notBefore = monotonic() + wait;
         if (tries < this._client.maxTries) continue;
         if (out.bare) {
-          // Still a bare 429/503 after the last try: nothing was stored and nothing is lost. The
+          // Still a bare 429/503 after the last try: nothing was stored and every point is kept. The
           // points go back to the front with their `t`, the batch cap stays, and the client waits
           // the backoff step set above (15-30 s) before it sends again. Only an overflow of the
           // buffer drops (the oldest points, counted as dropped).
@@ -1106,7 +1106,7 @@ class Batcher {
       // With Retry-After the server says when to come back; without, the backoff decides.
       const seconds = parseRetryAfter(retryAfterHeader);
       // Without a usable Retry-After it is retried with the 502/504 backoff (`bare`), and after
-      // the last try its points go back into the buffer instead of being lost.
+      // the last try its points go back into the buffer and are kept.
       if (seconds === null) return { class: "retry", detail: `HTTP ${status} without Retry-After`, status, wait: null, bare: true };
       return { class: "retry", detail: `HTTP ${status}`, status, wait: seconds * 1000 };
     }
@@ -1130,7 +1130,7 @@ class Batcher {
       err.code = "EZSTAT_BATCH";
       this._client.onError(err);
     } catch {
-      // An error handler must never turn a lost point into a crash.
+      // An error handler must never turn an unsent point into a crash.
     } finally {
       this._reporting = false;
     }

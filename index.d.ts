@@ -91,7 +91,7 @@ export declare const MAX_RETRY_AFTER: 300;
 export declare const COMPRESS_MIN_POINTS: 10;
 export declare const ZSTD_LEVEL: 3;
 export declare const MAX_COMPRESSED_BYTES: 262144;
-export declare const USER_AGENT: "ezstat-js/0.4.1";
+export declare const USER_AGENT: "ezstat-js/0.4.2";
 /** The wait in ms before retry number `tries`: exponential, capped at BACKOFF_MAX_MS, with jitter. */
 export declare function backoffMs(tries: number, random?: () => number, baseMs?: number): number;
 /** The `flushJitter` option as used: clamped to 0..0.5; not a finite number gives 0.2. */
@@ -106,5 +106,5 @@ export declare function validStatName(stat: unknown): boolean;
 export declare function parseRetryAfter(header: string | null | undefined, now?: number): number | null;
 /** Replaces the API key, as written and in its escaped forms, with [redacted]. */
 export declare function redact(text: string, key: string): string;
-export declare const VERSION: "0.4.1";
+export declare const VERSION: "0.4.2";
 export default EzStat;

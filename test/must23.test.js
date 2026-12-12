@@ -84,7 +84,7 @@ async function heavyServer(t, limit, codeFor = () => 429) {
   return { url: `http://127.0.0.1:${server.address().port}`, seen, stored };
 }
 
-test("a batch over 100 points refused with 429 + Retry-After lowers the cap to 100 and nothing is lost", async (t) => {
+test("a batch over 100 points refused with 429 + Retry-After lowers the cap to 100 and every point is delivered", async (t) => {
   const srv = await heavyServer(t, 100);
   const ez = new EzStat(KEY, { baseUrl: srv.url, timeoutMs: 3000, compress: false });
   assert.equal(ez.batchPointsCap, 1000);

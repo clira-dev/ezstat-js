@@ -1,6 +1,10 @@
 # Changelog
 
-## 0.4.1 (unreleased)
+## 0.4.2
+
+- Test wording cleanup.
+
+## 0.4.1
 
 - Retry rule: 502, 504, timeouts and lost connections are retried as before. A 429 or 503 with
   a usable `Retry-After` is retried after that wait; without one it is retried with the same

@@ -250,7 +250,7 @@ class DedupeEngine {
   }
 }
 
-test("integration: partial 503s and resets after store give 0 dups and 0 loss after retry", async (t) => {
+test("integration: partial 503s and resets after store give no duplicates and deliver every point after retry", async (t) => {
   const engine = await new DedupeEngine().start();
   t.after(() => engine.stop());
   // 2,500 points: several batches, a partial 503 or a reset-after-store on most requests.
@@ -263,7 +263,7 @@ test("integration: partial 503s and resets after store give 0 dups and 0 loss af
   const st = ez.stats();
   assert.equal(st.sent, offered, JSON.stringify(st));
   assert.equal(st.failed, 0);
-  assert.equal(engine.rows, offered, "stored = offered: 0 loss");
+  assert.equal(engine.rows, offered, "stored = offered: all points delivered");
   assert.ok(engine.dups() > 0, "the retries really re-sent stored points");
   assert.ok(engine.maxPoints <= MAX_BATCH_POINTS, `a request carried ${engine.maxPoints} points`);
   // Each distinct (stat, t, ikey) is kept once: 0 dups in storage.

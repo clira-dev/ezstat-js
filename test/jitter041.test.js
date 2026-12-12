@@ -38,9 +38,9 @@ function sequence(...values) {
   return () => values[Math.min(i++, values.length - 1)];
 }
 
-test("0.4.1: version, defaults and constants", () => {
-  assert.equal(VERSION, "0.4.1");
-  assert.equal(USER_AGENT, "ezstat-js/0.4.1");
+test("0.4.2: version, defaults and constants", () => {
+  assert.equal(VERSION, "0.4.2");
+  assert.equal(USER_AGENT, "ezstat-js/0.4.2");
   assert.equal(FLUSH_INTERVAL_MS, 10000);
   assert.equal(FLUSH_JITTER, 0.2);
   assert.equal(MAX_FLUSH_JITTER, 0.5);
