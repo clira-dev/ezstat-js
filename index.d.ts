@@ -24,6 +24,16 @@ export interface EzStatOptions {
   fast?: boolean;
   /** Compress batches of 10 or more points with zstd when Node has it (default true). */
   compress?: boolean;
+  /**
+   * Send batches to the Rust batch endpoint `POST {baseUrl}/ez/batch` first (default false, opt-in; do not turn on before L2 is live: a batch sent there gets no Node/Supabase copy), with
+   * the API key in `X-Api-Key` and a UUIDv7 in `Ez-Batch-Id`, the body holding the points alone.
+   * A batch falls back to the Node endpoint (`POST {baseUrl}/api/ez`) only when the Rust attempt
+   * stored nothing: no connection could be established, or the answer was 404, 405 or 501. Any
+   * other answer stays on the Rust endpoint and is retried there with the same `Ez-Batch-Id`;
+   * after a fallback the client keeps to the Node endpoint for ten minutes. `false` sends every
+   * batch to the Node endpoint, exactly as before.
+   */
+  batchEndpoint?: boolean;
   /** Tries per batch, the first included (default 5, at most 20). */
   maxTries?: number;
   /** Base of the exponential retry backoff in ms (default 500). */
@@ -91,7 +101,7 @@ export declare const MAX_RETRY_AFTER: 300;
 export declare const COMPRESS_MIN_POINTS: 10;
 export declare const ZSTD_LEVEL: 3;
 export declare const MAX_COMPRESSED_BYTES: 262144;
-export declare const USER_AGENT: "ezstat-js/0.4.2";
+export declare const USER_AGENT: "ezstat-js/0.4.3";
 /** The wait in ms before retry number `tries`: exponential, capped at BACKOFF_MAX_MS, with jitter. */
 export declare function backoffMs(tries: number, random?: () => number, baseMs?: number): number;
 /** The `flushJitter` option as used: clamped to 0..0.5; not a finite number gives 0.2. */
@@ -106,5 +116,5 @@ export declare function validStatName(stat: unknown): boolean;
 export declare function parseRetryAfter(header: string | null | undefined, now?: number): number | null;
 /** Replaces the API key, as written and in its escaped forms, with [redacted]. */
 export declare function redact(text: string, key: string): string;
-export declare const VERSION: "0.4.2";
+export declare const VERSION: "0.4.3";
 export default EzStat;

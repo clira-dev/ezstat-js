@@ -1,10 +1,10 @@
-// EzStat client 0.4.2: zero dependencies, Node >= 18 (the per-point path also runs in Deno, Bun,
+// EzStat client 0.4.3: zero dependencies, Node >= 18 (the per-point path also runs in Deno, Bun,
 // edge runtimes and browsers; batching, on by default in Node, uses the Node http/https keep-alive
 // agent and Node's built-in zstd when it has one).
 // API reference: https://ezstat.dev/docs
 const STAT_RE = /^[A-Za-z0-9 ._-]{1,128}$/;
 
-export const VERSION = "0.4.2";
+export const VERSION = "0.4.3";
 export const MAX_BATCH_POINTS = 1000;
 // The server takes 1000 points or 1,000,000 bytes per request; a batch stays far below both.
 export const MAX_BATCH_BYTES = 64 * 1024;
@@ -38,12 +38,14 @@ export const COMPRESS_MIN_POINTS = 10;
 export const ZSTD_LEVEL = 3;
 /** A compressed body larger than this goes uncompressed (the server's compressed-body cap). */
 export const MAX_COMPRESSED_BYTES = 256 * 1024;
-export const USER_AGENT = "ezstat-js/0.4.2";
+export const USER_AGENT = "ezstat-js/0.4.3";
 // What one point's ikey adds to its JSON at most: ,"ikey":"<16 + up to 11 + 1 + up to 3>".
 const IKEY_ITEM_BYTES = 41;
 // What the batch token adds to the body at most: ,"batch":"<32 hex>:<up to 16 digits>".
 const TOKEN_BYTES = 60;
 const KEEPALIVE_IDLE_MS = 30000;
+// How long a client stays on the Node endpoint after it fell back from the Rust batch endpoint.
+const NODE_STICKY_MS = 10 * 60 * 1000;
 
 export class EzStatError extends Error {
   /**
@@ -453,6 +455,44 @@ export function batchIkey(prefix, seq, index) {
   return `${prefix}${seq.toString(36)}-${index}`;
 }
 
+/**
+ * A UUIDv7 as canonical 8-4-4-4-12 lowercase hex: the first 48 bits are `ms` (Unix milliseconds),
+ * then the version nibble 7, 74 random bits and the variant 10xx.
+ */
+function uuidV7(ms, bytes = randomBytes(10)) {
+  const b = new Uint8Array(16);
+  let t = Math.floor(ms);
+  for (let i = 5; i >= 0; i -= 1) { b[i] = t % 256; t = Math.floor(t / 256); }
+  b.set(bytes.subarray(0, 10), 6);
+  b[6] = (b[6] & 0x0f) | 0x70; // version 7
+  b[8] = (b[8] & 0x3f) | 0x80; // variant 10xx
+  const hex = Buffer.from(b).toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+// --- routing: the Rust batch endpoint, the Node endpoint only as a fallback ------------------
+//
+// With `batchEndpoint` (OFF by default; opt in with batchEndpoint: true, and not before L2 is live, because a batch sent there gets no Node/Supabase copy) a batch goes to POST {baseUrl}/ez/batch first. That request
+// carries the API key in `X-Api-Key`, the batch's UUIDv7 in `Ez-Batch-Id` and a body of
+// {"data":[{"stat":..,"count"|"value":..,"t":..}, ..]}: no ezkey, no batch token, no per-point
+// ikey, every point with the `t` it was recorded with. The `Ez-Batch-Id` is drawn once, when the
+// batch is taken, and every retry of that batch sends the same id and the same bytes.
+//
+// A batch falls back to the Node endpoint (POST {baseUrl}/api/ez, today's request: the ezkey, the
+// batch token and the per-point ikeys in the body) ONLY when the Rust attempt provably stored
+// nothing:
+//   (a) the connection was never established (ECONNREFUSED, a DNS failure, a connect timeout
+//       before any request byte was written), or
+//   (b) the answer was HTTP 404, 405 or 501 (the endpoint is not enabled on this server).
+// Every other outcome stays on the Rust endpoint and is retried there with the same
+// `Ez-Batch-Id`: a 2xx, any other 4xx (400, 401, 413, 415, 422 are decided: no retry, no
+// fallback), a 429 (with Retry-After), a 5xx, and a read timeout or a reset after the request was
+// sent. A batch that has been sent to the Node endpoint once stays there for all its retries and
+// never moves back; after a fallback the client keeps to the Node endpoint for ten minutes, then
+// the next new batch tries the Rust endpoint again. The two endpoints dedupe on different
+// identities, so this rule is what keeps a batch from being stored twice: a batch falls back only
+// while no attempt of it on the Rust endpoint can have stored anything.
+
 // --- the batcher (on by default) ------------------------------------------------------------
 
 const LIVE = new Set(); // WeakRef<Batcher>: batchers that may still have points at process end
@@ -532,6 +572,7 @@ class Batcher {
     this._ikeyPrefix = base64url(id.subarray(0, 12)); // 16 characters
     this._batchSeq = 0;
     this._carry = null; // a batch that was taken but must go out again, unchanged
+    this._nodeOnlyUntil = 0; // until when new batches go straight to the Node endpoint
     this._compress = client._compress; // turned off for good when the server refuses zstd
     this._flushIntervalMs = client.flushIntervalMs; // the interval each timed wait is drawn around
     this._closePromise = null;
@@ -642,6 +683,10 @@ class Batcher {
     const token = `${this._sender}:${seq}`;
     const prefix = `${this._prefix()},"batch":"${token}","data":[`;
     const parts = [prefix];
+    // A new batch goes to the Rust endpoint unless the client is still pinned to the Node one
+    // after a fallback. Its body holds the points alone: no ezkey, no batch token, no ikey.
+    const rust = this._client.batchEndpoint && monotonic() >= this._nodeOnlyUntil;
+    const rustParts = rust ? ['{"data":['] : null;
     let size = this._prefixBytes() + 2;
     let n = 0;
     const items = [];
@@ -655,6 +700,7 @@ class Batcher {
       items.push(it);
       if (n) parts.push(",");
       parts.push(`${it.data},"ikey":"${batchIkey(this._ikeyPrefix, seq, n)}"}`);
+      if (rustParts) rustParts.push(n ? "," : "", `${it.data}}`);
       size += extra;
       n += 1;
     }
@@ -662,7 +708,18 @@ class Batcher {
     this._batchSeq = seq;
     this._waitMs = null; // the next timed flush draws its own wait
     parts.push("]}");
-    return { body: parts.join(""), n, items, token, tries: 0, zbody: undefined };
+    const batch = {
+      body: parts.join(""), n, items, token, tries: 0, zbody: undefined, route: "node",
+      rustSent: false, // an attempt on the Rust endpoint may have stored part of this batch
+    };
+    if (rust) {
+      // Both bodies are built once, here: a retry (on either endpoint) sends the same bytes.
+      batch.route = "rust";
+      batch.rustBody = `${rustParts.join("")}]}`;
+      batch.batchId = uuidV7(Date.now());
+      batch.rustZbody = undefined;
+    }
+    return batch;
   }
 
   /** The points of a batch the server refused as too heavy go back to the front, unchanged. */
@@ -855,7 +912,10 @@ class Batcher {
    * backoff and jitter (a Retry-After is honoured), at most MAX_TRIES tries in all. Every try
    * sends the same body: the same batch token and the same per-point ikeys, so a batch that was
    * partly stored before an error is not stored twice. Other answers are not retried. After the last try a bare 429/503 puts its points back
-   * into the buffer instead of failing them.
+   * into the buffer instead of failing them.; a batch on the Rust endpoint is kept
+   * whole instead (same Ez-Batch-Id, same bytes), so a partial commit is deduped, never stored twice.
+   * A batch on the Rust endpoint (see the routing rule above) is retried there with the same
+   * `Ez-Batch-Id`; it goes to the Node endpoint only when the Rust attempt stored nothing.
    */
   async _deliver(batch, deadline) {
     const n = batch.n;
@@ -872,9 +932,27 @@ class Batcher {
       }
       tries += 1;
       const out = await this._post(batch, this._attemptTimeout(deadline));
+      // A Rust attempt that is not provably empty may have stored part of the batch.
+      if (batch.route === "rust" && out.class !== "fallback") batch.rustSent = true;
       if (out.class === "accepted") {
         this._counts.sent += n;
         return { started: true };
+      }
+      if (out.class === "fallback") {
+        if (batch.rustSent) {
+          // An earlier attempt on the Rust endpoint may have stored part of this batch, and the
+          // Node endpoint dedupes on another identity: no fallback now. A connect failure is
+          // retried on the Rust endpoint like any other; a 404/405/501 is final.
+          out.class = out.status === undefined ? "retry" : "failed";
+        } else {
+          // The Rust attempt stored nothing (no connection, or 404/405/501): this batch goes to
+          // the Node endpoint now and for all its retries, and the client stays there for ten
+          // minutes.
+          batch.route = "node";
+          this._nodeOnlyUntil = monotonic() + NODE_STICKY_MS;
+          tries -= 1; // not a try of this batch: the same points go out again at once
+          continue;
+        }
       }
       if (out.class === "encoding") {
         // The server does not take zstd bodies: send this batch and every later one plain. The
@@ -883,7 +961,8 @@ class Batcher {
         tries -= 1;
         continue;
       }
-      if (out.class === "retry" && out.status === 429 && !out.bare && n > REDUCED_BATCH_POINTS) {
+      if (out.class === "retry" && out.status === 429 && !out.bare && n > REDUCED_BATCH_POINTS
+        && batch.route !== "rust") {
         // Nothing was stored: the batch is heavier than the server will take. Cap this client at
         // 100 points for good and put the points back, in order, to leave as smaller batches.
         this._client._batchPointsCap = REDUCED_BATCH_POINTS;
@@ -903,6 +982,14 @@ class Batcher {
           // points go back to the front with their `t`, the batch cap stays, and the client waits
           // the backoff step set above (15-30 s) before it sends again. Only an overflow of the
           // buffer drops (the oldest points, counted as dropped).
+          if (batch.route === "rust") {
+            // L3-G2: on the Rust route an earlier attempt may have stored part of the batch (a
+            // proxy 503 after a partial commit), and the server dedupes on Ez-Batch-Id. Re-forming
+            // the points into a new batch would draw a new id and store them twice, so the batch
+            // is kept whole (same Ez-Batch-Id, same bytes, same t) and goes again first.
+            this._restore(batch);
+            return { started: true };
+          }
           this._requeue(batch);
           return { started: true };
         }
@@ -965,37 +1052,47 @@ class Batcher {
     return agent;
   }
 
+  /** The Node endpoint: the body carries the ezkey, the batch token and the per-point ikeys. */
   _batchUrl() {
     return `${this._client.baseUrl}/api/ez`;
   }
 
+  /** The Rust batch endpoint: the key in a header, the points alone in the body. */
+  _rustUrl() {
+    return `${this._client.baseUrl}/ez/batch`;
+  }
+
   /** Sends one batch and sorts the answer into an outcome class. Never rejects. */
   async _post(batch, timeout) {
-    let body = batch.body;
+    const route = batch.route === "rust" ? "rust" : "node";
+    const rust = route === "rust";
+    const plain = rust ? batch.rustBody : batch.body;
+    const cache = rust ? "rustZbody" : "zbody"; // the compressed bytes, kept for the retries
+    let body = plain;
     let compressed = false;
     if (this._compress && batch.n >= COMPRESS_MIN_POINTS) {
-      if (batch.zbody === undefined) {
-        batch.zbody = null;
+      if (batch[cache] === undefined) {
+        batch[cache] = null;
         const z = await loadZlib();
         if (z) {
           try {
-            const out = z.zstdCompressSync(Buffer.from(batch.body, "utf8"), {
+            const out = z.zstdCompressSync(Buffer.from(plain, "utf8"), {
               params: { [z.constants.ZSTD_c_compressionLevel]: ZSTD_LEVEL },
             });
-            if (out.length <= MAX_COMPRESSED_BYTES) batch.zbody = out;
+            if (out.length <= MAX_COMPRESSED_BYTES) batch[cache] = out;
           } catch {
-            batch.zbody = null; // goes plain
+            batch[cache] = null; // goes plain
           }
         }
       }
-      if (batch.zbody) {
-        body = batch.zbody;
+      if (batch[cache]) {
+        body = batch[cache];
         compressed = true;
       }
     }
     let url;
     try {
-      url = new URL(this._batchUrl());
+      url = new URL(rust ? this._rustUrl() : this._batchUrl());
     } catch {
       return { class: "failed", detail: "base URL is not valid" };
     }
@@ -1027,27 +1124,43 @@ class Batcher {
         this._active = null;
         resolve(out);
       };
-      const req = mod.request(url, {
-        method: "POST",
-        agent,
-        headers: {
-          "Content-Type": "application/json",
-          "Accept": "application/json",
-          "X-EzStat-Strict": "1",
-          "User-Agent": USER_AGENT,
-          "X-Ez-Batch-Id": batch.token,
-          ...(compressed ? { "Content-Encoding": "zstd" } : {}),
-        },
-      }, (res) => {
+      const onAnswer = (res) => {
         const chunks = [];
         res.on("data", (c) => chunks.push(c));
         res.on("error", () => finish({ class: "failed", detail: "the answer could not be read" }));
         res.on("end", () => {
           this._lastUsed = monotonic();
           finish(this._sort(res.statusCode, Buffer.concat(chunks).subarray(0, MAX_ANSWER_SCAN).toString("utf8"),
-            res.headers["retry-after"], compressed));
+            res.headers["retry-after"], compressed, route));
         });
-      });
+      };
+      // The Rust endpoint takes the key in a header; the Node one takes it in the body, as ever.
+      const headers = rust
+        ? {
+          "Content-Type": "application/json",
+          "X-Api-Key": this._client.apiKey,
+          "Ez-Batch-Id": batch.batchId,
+          ...(compressed ? { "Content-Encoding": "zstd" } : {}),
+        }
+        : {
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+          "X-EzStat-Strict": "1",
+          "User-Agent": USER_AGENT,
+          "X-Ez-Batch-Id": batch.token,
+          ...(compressed ? { "Content-Encoding": "zstd" } : {}),
+        };
+      let req;
+      try {
+        req = mod.request(url, { method: "POST", agent, headers }, onAnswer);
+      } catch (err) {
+        // A key that cannot be a header value: nothing left the process, so nothing is retried
+        // and nothing falls back. The message never carries the key.
+        return finish({
+          class: "failed",
+          detail: redact(`the request could not be built (${err.code || err.message})`, this._client.apiKey),
+        });
+      }
       this._active = req; // close() ends it at its deadline
       req.on("socket", (socket) => {
         if (req.reusedSocket || !socket.connecting) {
@@ -1071,33 +1184,43 @@ class Batcher {
         this._dropConnections();
         if (!connected) {
           // Nothing was sent, whatever the code says: a connect failure, a timeout during the
-          // connect and a TLS handshake failure included, is tried again.
-          return finish({
-            class: "retry",
-            detail: `could not connect (${timedOut ? "timeout" : err.code || err.message})`,
-          });
+          // connect and a TLS handshake failure included, is tried again. On the Rust endpoint
+          // nothing was stored either, so this batch may go to the Node endpoint.
+          const detail = `could not connect (${timedOut ? "timeout" : err.code || err.message})`;
+          return finish({ class: rust ? "fallback" : "retry", detail });
         }
-        // Sent, then no answer: tried again. The same token and ikeys go, so the server drops
-        // whatever part of the batch it already stored.
+        // Sent, then no answer: tried again on the same endpoint. The same token and ikeys (or
+        // the same Ez-Batch-Id) go, so the server drops whatever part it already stored.
         if (timedOut) return finish({ class: "retry", detail: "timed out after sending" });
         return finish({ class: "retry", detail: "connection lost after sending" });
       });
       req.on("close", () => {
-        // A request closed any other way must not hold the send lock for ever.
+        // A request closed any other way must not hold the send lock for ever. Nothing proves
+        // that no byte reached the server, so this is never a fallback.
         finish({ class: "retry", detail: "the connection closed before an answer" });
       });
       req.end(body);
     });
   }
 
-  _sort(status, text, retryAfterHeader, compressed = false) {
+  _sort(status, text, retryAfterHeader, compressed = false, route = "node") {
+    const rust = route === "rust";
     if (status >= 200 && status < 300) {
       if (isErrorAnswer(text)) return { class: "failed", detail: `HTTP ${status} with an error answer` };
       return { class: "accepted", detail: "" };
     }
-    // 415: the server knows no zstd. 400 to a compressed body: a server with decoding off read
-    // the zstd bytes as JSON. Either way the batch goes again uncompressed.
-    if (compressed && (status === 415 || status === 400)) return { class: "encoding", detail: `HTTP ${status}` };
+    if (rust) {
+      // 404, 405 and 501: the Rust endpoint is not enabled on this server and nothing was
+      // stored, so this batch may go to the Node endpoint (see the routing rule above).
+      if (status === 404 || status === 405 || status === 501) {
+        return { class: "fallback", detail: `HTTP ${status}`, status };
+      }
+      // 415 and 400 to a zstd body are decided refusals here: the batch is not sent again.
+    } else if (compressed && (status === 415 || status === 400)) {
+      // 415: the server knows no zstd. 400 to a compressed body: a server with decoding off read
+      // the zstd bytes as JSON. Either way the batch goes again uncompressed.
+      return { class: "encoding", detail: `HTTP ${status}` };
+    }
     // A body that says "do not retry" is final, whatever the status and any Retry-After.
     if (/do not retry/i.test(text.slice(0, MAX_ANSWER_SCAN))) {
       return { class: "failed", detail: `HTTP ${status} (the answer says do not retry)` };
@@ -1113,6 +1236,9 @@ class Batcher {
     if (status === 502 || status === 504) {
       return { class: "retry", detail: `HTTP ${status}`, status, wait: null };
     }
+    // The Rust endpoint dedupes partial commits by Ez-Batch-Id, so any other 5xx is retried
+    // there too. The Node endpoint keeps today's rule: only 502 and 504 are.
+    if (rust && status >= 500) return { class: "retry", detail: `HTTP ${status}`, status, wait: null };
     return { class: "failed", detail: `HTTP ${status}` };
   }
 
@@ -1144,7 +1270,7 @@ export class EzStat {
    * @param {string} apiKey
    * @param {{baseUrl?: string, timeoutMs?: number, fetch?: typeof fetch, strict?: boolean,
    *          batch?: boolean, flushIntervalMs?: number, fast?: boolean, flushJitter?: number,
-   *          onError?: (err: Error) => void}} [opts]
+   *          batchEndpoint?: boolean, onError?: (err: Error) => void}} [opts]
    *   `strict: true` sends `X-EzStat-Strict: 1`, so a rejected write is a real HTTP
    *   error (429 when the datapoint quota is exceeded) instead of HTTP 200.
    *   Either way, a 200 body with `status: "error"` is treated as a failure.
@@ -1155,6 +1281,11 @@ export class EzStat {
    *   1000 instead; an explicit `flushIntervalMs` wins over it.
    *   `onDrop(n, total)` is called when the buffer is full and its oldest points are dropped.
    *   `compress: false` never compresses batches.
+   *   `batchEndpoint` (default false, opt-in) sends batches to the Rust batch endpoint
+   *   `POST {baseUrl}/ez/batch` first, with the key in `X-Api-Key` and a UUIDv7 in
+   *   `Ez-Batch-Id`, and falls back to the Node endpoint only when that attempt stored nothing
+   *   (see the routing rule above). `batchEndpoint: false` sends every batch to the Node
+   *   endpoint, exactly as before.
    *   `flushJitter` (default 0.2) spreads timed flushes: each waits the flush interval in use
    *   times a factor drawn from [1 - flushJitter, 1 + flushJitter], again for every flush; 0 turns
    *   it off, at most 0.5. The drawn wait is not clamped to 30000.
@@ -1179,6 +1310,9 @@ export class EzStat {
     // Each timed flush waits the interval in use times U(1 - j, 1 + j): default 0.2, 0 off, at most 0.5.
     this.flushJitter = flushJitterOption(opts.flushJitter);
     this._compress = opts.compress !== false;
+    // Routing: the Rust batch endpoint first only when opted in (default off); off keeps every batch on the
+    // Node endpoint.
+    this.batchEndpoint = opts.batchEndpoint === true;
     this._counts = { sent: 0, failed: 0, dropped: 0 };
     this._batchPointsCap = MAX_BATCH_POINTS; // lowered to 100 for good by a 429 on a bigger batch
     // Batching is on unless `batch: false` or `batching: false`. It needs Node's http/https and

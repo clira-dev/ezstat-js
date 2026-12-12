@@ -191,7 +191,7 @@ test("other fetch failures are passed through unchanged", async () => {
   await assert.rejects(ez.count("signups"), (e) => e === boom);
 });
 
-test("the version is 0.4.2", () => {
-  assert.equal(VERSION, "0.4.2");
-  assert.equal(USER_AGENT, "ezstat-js/0.4.2");
+test("the version is 0.4.3", () => {
+  assert.equal(VERSION, "0.4.3");
+  assert.equal(USER_AGENT, "ezstat-js/0.4.3");
 });

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.3 (2026-12-12)
+
+- New opt-in `batchEndpoint` option (default off). When on, batches go to the Rust `/ez/batch` route with an `X-Api-Key` header and an `Ez-Batch-Id`; with the option off, requests are unchanged.
+- Retry idempotency (only when `batchEndpoint` is on): after a bare 429/503 on the last try, the batch is kept whole and sent again with the same `Ez-Batch-Id`, the same bytes and the same `t`, instead of requeueing its points under a new id. This prevents duplicate batches on transient 429/503 responses.
+
 ## 0.4.2
 
 - Test wording cleanup.
